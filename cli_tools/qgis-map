@@ -1,0 +1,624 @@
+#!/usr/bin/python3
+# ↑ 这里**必须**是 Debian 自带的 python3，不是 `env python3`。
+#   PyQGIS 是针对 /usr/bin/python3 编译的，镜像里的 python 3.12 import 不到 qgis。
+#   （其它包装脚本正好相反，用 `env python3` 才能 import 到 pptx/PIL。别搞混。）
+"""qgis-map —— 用 QGIS 做地图。
+
+    qgis-map --json project new map.qgz
+    qgis-map --json layer add map.qgz cities.geojson --name 城市
+    qgis-map --json layer list map.qgz
+    qgis-map --json feature add map.qgz --layer 城市 --wkt "POINT(139.69 35.68)" \
+                    --attr name=东京 --attr value=120
+    qgis-map --json basemap map.qgz            加一层 OpenStreetMap 底图（需要出网）
+    qgis-map --json render map.qgz map.png [--width 1600] [--label name] [--size-by value]
+    qgis-map --json process list [--filter buffer]
+    qgis-map --json process help native:buffer
+    qgis-map --json process run native:buffer --param INPUT=cities.geojson \
+                    --param DISTANCE=0.1 --param OUTPUT=buffer.gpkg
+    qgis-map --json import map.qgz buffer.gpkg --name 缓冲区
+    qgis-map --json export map.qgz map.pdf
+    qgis-map --json session
+
+状态存在 .qgz 里：每次调用都会重新启动 QGIS，所以命令之间只有工程文件是共享的。
+WKT 是**经度在前**：POINT(lon lat)。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("XDG_RUNTIME_DIR", str(Path.cwd() / ".runtime"))
+_runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+_runtime.mkdir(parents=True, exist_ok=True)
+_runtime.chmod(0o700)  # Qt 会对 0755 的 runtime 目录刷一行警告
+
+JSON_OUTPUT = False
+# Debian 的 /usr/bin/qgis_process 是个 shell 包装脚本，它会 source /etc/default/qgis
+# 并把里面的 QGIS_OPTS='--noversioncheck' 传进来；qgis_process 不认识这个参数，
+# 于是**所有**调用都报 "Command --noversioncheck not known!"。直接调 .bin 绕开。
+QGIS_PROCESS = "/usr/bin/qgis_process.bin"
+OSM_URI = ("type=xyz&url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png"
+           "&zmax=19&zmin=0")
+PALETTE = ["#1f6feb", "#e8590c", "#2f9e44", "#c2255c", "#7048e8", "#0c8599"]
+
+
+def emit(payload: dict) -> None:
+    if JSON_OUTPUT:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+
+
+def die(message: str, hint: str = "") -> None:
+    if JSON_OUTPUT:
+        payload = {"ok": False, "error": message}
+        if hint:
+            payload["fix"] = hint
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=sys.stderr)
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+        if hint:
+            print(hint, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_relative(*paths: str) -> None:
+    for path in paths:
+        if path and (path.startswith(("/", "~")) or ".." in Path(path).parts):
+            die(f"'{path}' is not a bare relative file name.",
+                "Everything happens in the current workspace directory.")
+
+
+# ─────────────────────────────────────────────── QGIS 生命周期
+_APP = None
+
+
+def qgis():
+    global _APP
+    from qgis.core import QgsApplication
+
+    if _APP is None:
+        QgsApplication.setPrefixPath("/usr", True)
+        _APP = QgsApplication([], False)
+        _APP.initQgis()
+    return _APP
+
+
+def open_project(path: Path):
+    from qgis.core import QgsProject
+
+    qgis()
+    project = QgsProject.instance()
+    if not path.is_file():
+        die(f"'{path.name}' does not exist in the workspace.",
+            "Create it first: qgis-map project new map.qgz")
+    if not project.read(str(path)):
+        die(f"could not open '{path.name}' as a QGIS project.")
+    return project
+
+
+def layer_by_name(project, name: str):
+    matches = project.mapLayersByName(name)
+    if not matches:
+        available = [layer.name() for layer in project.mapLayers().values()]
+        die(f"there is no layer called '{name}'.",
+            f"Layers in this project: {', '.join(available) or '(none)'}")
+    return matches[0]
+
+
+# ─────────────────────────────────────────────────────── 子命令
+def cmd_project(args: argparse.Namespace) -> int:
+    from qgis.core import QgsCoordinateReferenceSystem, QgsProject
+
+    check_relative(args.file)
+    path = Path(args.file)
+    if args.action == "new":
+        if path.exists() and not args.force:
+            die(f"'{path.name}' already exists.", "Pass --force to start over.")
+        qgis()
+        project = QgsProject.instance()
+        project.clear()
+        project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+        project.setTitle(args.title or path.stem)
+        if not project.write(str(path)):
+            die(f"could not write '{path.name}'.")
+        emit({"ok": True, "created": path.name, "crs": "EPSG:3857",
+              "next": "add data with `layer add` or `feature add`, then `basemap`, then `render`"})
+        return 0
+
+    project = open_project(path)
+    layers = [
+        {"name": layer.name(), "type": layer.__class__.__name__,
+         "features": layer.featureCount() if hasattr(layer, "featureCount") else None}
+        for layer in project.mapLayers().values()
+    ]
+    emit({"ok": True, "file": path.name, "title": project.title(),
+          "crs": project.crs().authid(), "layers": layers})
+    return 0
+
+
+def cmd_layer(args: argparse.Namespace) -> int:
+    from qgis.core import QgsProject, QgsVectorLayer
+
+    check_relative(args.file)
+    path = Path(args.file)
+    project = open_project(path)
+
+    if args.action == "list":
+        layers = []
+        for layer in project.mapLayers().values():
+            info = {"name": layer.name(), "type": layer.__class__.__name__}
+            if hasattr(layer, "featureCount"):
+                info["features"] = layer.featureCount()
+                info["fields"] = [f.name() for f in layer.fields()]
+            layers.append(info)
+        emit({"ok": True, "layers": layers})
+        return 0
+
+    if args.action == "add":
+        if not args.source:
+            die("`layer add` needs a data file.", "Example: layer add map.qgz cities.geojson")
+        check_relative(args.source)
+        source = Path(args.source)
+        if not source.is_file():
+            die(f"'{source.name}' does not exist in the workspace.",
+                "Write the GeoJSON/CSV with the _write function first.")
+        name = args.name or source.stem
+        layer = QgsVectorLayer(str(source.resolve()), name, "ogr")
+        if not layer.isValid():
+            die(f"QGIS could not read '{source.name}' as vector data.",
+                "For CSV you need a geometry column; GeoJSON with EPSG:4326 is the easy path.")
+        project.addMapLayer(layer)
+        project.write(str(path))
+        emit({"ok": True, "added_layer": name, "features": layer.featureCount(),
+              "fields": [f.name() for f in layer.fields()],
+              "crs": layer.crs().authid()})
+        return 0
+
+    if args.action == "remove":
+        layer = layer_by_name(project, args.name)
+        project.removeMapLayer(layer.id())
+        project.write(str(path))
+        emit({"ok": True, "removed_layer": args.name})
+        return 0
+    return 0
+
+
+def cmd_feature(args: argparse.Namespace) -> int:
+    """把要素写进磁盘上的 GeoJSON，再挂进工程。
+
+    **不能用 memory 图层**：内存图层不会被 .qgz 保存，而这个工具每次调用都重启 QGIS，
+    结果就是每次 `feature add` 都在一个新的空图层上加一个点，
+    render 时数据范围为零 → 一张白图。这正是规格警告的那个最常见的失败。
+    """
+    from qgis.core import QgsGeometry, QgsVectorLayer
+
+    check_relative(args.file)
+    path = Path(args.file)
+    project = open_project(path)
+
+    attributes: dict[str, object] = {}
+    for item in args.attr or []:
+        if "=" not in item:
+            die(f"--attr expects name=value, got '{item}'.")
+        key, value = item.split("=", 1)
+        key, value = key.strip(), value.strip()
+        attributes[key] = float(value) if _looks_numeric(value) else value
+
+    geometry = QgsGeometry.fromWkt(args.wkt)
+    if geometry.isNull():
+        die(f"'{args.wkt}' is not valid WKT.",
+            "WKT is LONGITUDE FIRST: POINT(139.69 35.68) is Tokyo. "
+            "Other shapes: LINESTRING(x y, x y), POLYGON((x y, x y, x y, x y)).")
+
+    store = Path(re.sub(r"[^\w\-]+", "_", args.layer).strip("_") + ".geojson")
+    if store.is_file():
+        try:
+            collection = json.loads(store.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            die(f"'{store.name}' is not valid GeoJSON any more.",
+                "Delete it and add the features again.")
+    else:
+        collection = {"type": "FeatureCollection",
+                      "crs": {"type": "name",
+                              "properties": {"name": "urn:ogc:def:crs:OGC:1.3/CRS84"}},
+                      "features": []}
+
+    collection["features"].append({
+        "type": "Feature",
+        "geometry": json.loads(geometry.asJson()),
+        "properties": attributes,
+    })
+    store.write_text(json.dumps(collection, ensure_ascii=False), encoding="utf-8")
+
+    for existing in project.mapLayersByName(args.layer):
+        project.removeMapLayer(existing.id())
+    layer = QgsVectorLayer(str(store.resolve()), args.layer, "ogr")
+    if not layer.isValid():
+        die(f"could not load '{store.name}' back into the project.")
+    project.addMapLayer(layer)
+    project.write(str(path))
+
+    emit({"ok": True, "layer": args.layer, "stored_in": store.name,
+          "features": layer.featureCount(),
+          "fields": [f.name() for f in layer.fields()],
+          "added": args.wkt[:80]})
+    return 0
+
+
+def _looks_numeric(value: str) -> bool:
+    try:
+        float(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def cmd_basemap(args: argparse.Namespace) -> int:
+    from qgis.core import QgsRasterLayer
+
+    check_relative(args.file)
+    path = Path(args.file)
+    project = open_project(path)
+    if project.mapLayersByName("OpenStreetMap"):
+        emit({"ok": True, "note": "the OpenStreetMap basemap is already in this project"})
+        return 0
+    layer = QgsRasterLayer(OSM_URI, "OpenStreetMap", "wms")
+    if not layer.isValid():
+        die("could not create the OpenStreetMap tile layer.",
+            "Tiles need outbound network access from the container.")
+    project.addMapLayer(layer)
+    # 底图要垫在最下面
+    order = project.layerTreeRoot()
+    node = order.findLayer(layer.id())
+    if node is not None:
+        clone = node.clone()
+        order.insertChildNode(-1, clone)
+        order.removeChildNode(node)
+    project.write(str(path))
+    emit({"ok": True, "added_layer": "OpenStreetMap",
+          "note": "tiles are fetched at render time, so rendering needs network access"})
+    return 0
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    """自动框定数据范围再出图。
+
+    手搭 layout 时 auto-extent 面积为零会得到一张**白图**，这是最常见的失败，
+    所以这里的 render 一定自己算范围、留边距，并在范围为零时报错而不是画白图。
+    """
+    from qgis.core import (
+        QgsCoordinateTransform,
+        QgsMapSettings,
+        QgsMapRendererParallelJob,
+        QgsMarkerSymbol,
+        QgsPalLayerSettings,
+        QgsProject,
+        QgsRectangle,
+        QgsTextFormat,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+    from qgis.PyQt.QtCore import QEventLoop, QSize
+    from qgis.PyQt.QtGui import QColor, QFont
+
+    check_relative(args.file, args.output)
+    path, out = Path(args.file), Path(args.output)
+    if out.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+        die("render writes a PNG. Use `export` for PDF.")
+    project = open_project(path)
+
+    layers = list(project.mapLayers().values())
+    if not layers:
+        die("this project has no layers, so there is nothing to draw.",
+            "Add data with `layer add` or `feature add` first.")
+
+    vectors = [layer for layer in layers if isinstance(layer, QgsVectorLayer)]
+    if not vectors:
+        die("this project only has a basemap and no data.",
+            "Add your own points/lines/polygons before rendering.")
+
+    # 点图层给个看得见的样式
+    for index, layer in enumerate(vectors):
+        if layer.geometryType() == 0:  # point
+            symbol = QgsMarkerSymbol.createSimple({
+                "name": "circle",
+                "color": PALETTE[index % len(PALETTE)],
+                "outline_color": "#ffffff",
+                "outline_width": "0.4",
+                "size": "6.0",
+            })
+            layer.renderer().setSymbol(symbol)
+        if args.label:
+            settings = QgsPalLayerSettings()
+            settings.fieldName = args.label
+            settings.enabled = True
+            # QGIS 3.22 的枚举：0=AroundPoint，1=OverPoint。
+            # 写 1 的话标签正好压在点上，点就看不见了。
+            settings.placement = 0
+            settings.dist = 2.2
+            text = QgsTextFormat()
+            font = QFont("Noto Sans CJK SC")
+            font.setPointSize(11)
+            text.setFont(font)
+            text.setColor(QColor("#16202e"))
+            buffer = text.buffer()
+            buffer.setEnabled(True)
+            buffer.setSize(1.1)
+            buffer.setColor(QColor("#ffffff"))
+            text.setBuffer(buffer)
+            settings.setFormat(text)
+            if layer.fields().indexOf(args.label) < 0:
+                die(f"layer '{layer.name()}' has no field '{args.label}' to label with.",
+                    f"Fields: {', '.join(f.name() for f in layer.fields())}")
+            layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+            layer.setLabelsEnabled(True)
+
+    settings = QgsMapSettings()
+    settings.setDestinationCrs(project.crs())
+    settings.setLayers(list(reversed(layers)))
+    settings.setBackgroundColor(QColor("#ffffff"))
+    settings.setOutputSize(QSize(args.width, int(args.width * 0.66)))
+
+    # 自动范围：只按有数据的图层算，再往外放 12%
+    extent = QgsRectangle()
+    extent.setMinimal()
+    for layer in vectors:
+        if layer.featureCount() == 0:
+            continue
+        transform = QgsCoordinateTransform(layer.crs(), project.crs(), project)
+        try:
+            extent.combineExtentWith(transform.transformBoundingBox(layer.extent()))
+        except Exception:
+            extent.combineExtentWith(layer.extent())
+    if extent.isNull() or (extent.width() == 0 and extent.height() == 0):
+        die("the data extent is empty, so the map would come out blank.",
+            "Add at least one feature with a real geometry before rendering.")
+    if extent.width() == 0 or extent.height() == 0:
+        # 单点：给它一个方圆几公里的窗口，否则范围面积为零 = 白图
+        pad = 2000.0
+        extent.grow(pad)
+    extent.scale(1.24)
+    settings.setExtent(extent)
+
+    job = QgsMapRendererParallelJob(settings)
+    loop = QEventLoop()
+    job.finished.connect(loop.quit)
+    job.start()
+    loop.exec_()
+    image = job.renderedImage()
+    if not image.save(str(out)):
+        die(f"could not write '{out.name}'.")
+
+    emit({
+        "ok": True, "wrote": out.name, "bytes": out.stat().st_size,
+        "size": f"{settings.outputSize().width()}x{settings.outputSize().height()}",
+        "layers": [layer.name() for layer in layers],
+        "extent": f"{extent.xMinimum():.1f},{extent.yMinimum():.1f},"
+                  f"{extent.xMaximum():.1f},{extent.yMaximum():.1f}",
+        "next": "call the _show function on it: a map that renders can still be a blank tile",
+    })
+    return 0
+
+
+def cmd_process(args: argparse.Namespace) -> int:
+    if not Path(QGIS_PROCESS).exists():
+        die("qgis_process is not installed in this environment.")
+    if args.action == "list":
+        proc = _run_qgis_process(["list"])
+        algorithms = [
+            line.strip() for line in proc.stdout.splitlines()
+            if re.match(r"^\s+[a-z0-9]+:[a-z0-9_]+", line)
+        ]
+        if args.filter:
+            algorithms = [a for a in algorithms if args.filter.lower() in a.lower()]
+        emit({"ok": True, "count": len(algorithms), "algorithms": algorithms[:200]})
+        return 0
+    if args.action == "help":
+        if not args.algorithm:
+            die("`process help` needs an algorithm id, e.g. native:buffer.")
+        proc = _run_qgis_process(["help", args.algorithm])
+        print(_clean(proc.stdout + proc.stderr))
+        return 0
+    if args.action == "run":
+        if not args.algorithm:
+            die("`process run` needs an algorithm id, e.g. native:buffer.")
+        argv = ["run", args.algorithm, "--"]
+        for item in args.param or []:
+            if "=" not in item:
+                die(f"--param expects NAME=VALUE, got '{item}'.")
+            argv.append(item)
+        proc = _run_qgis_process(argv)
+        output = _clean(proc.stdout + proc.stderr)
+        if proc.returncode != 0:
+            die(f"{args.algorithm} failed.",
+                output[:800] + "\n\nRun `process help " + args.algorithm + "` to see the parameters.")
+        produced = [
+            item.split("=", 1)[1] for item in (args.param or [])
+            if item.startswith("OUTPUT=")
+        ]
+        emit({"ok": True, "algorithm": args.algorithm, "output": output[-1500:],
+              "produced": [p for p in produced if Path(p).exists()],
+              "next": "bring the result into the project with `import map.qgz <file>`"})
+        return 0
+    return 0
+
+
+def _run_qgis_process(argv: list[str]) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    return subprocess.run([QGIS_PROCESS, *argv], capture_output=True, text=True,
+                          timeout=280, stdin=subprocess.DEVNULL, env=env)
+
+
+def _clean(text: str) -> str:
+    noise = re.compile(r"QStandardPaths|DeprecationWarning|setapi|^\s*$")
+    return "\n".join(line for line in text.splitlines() if not noise.search(line))
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """把 processing 算法产出的 .gpkg / .geojson 读回项目。"""
+    from qgis.core import QgsVectorLayer
+
+    check_relative(args.file, args.source)
+    path, source = Path(args.file), Path(args.source)
+    project = open_project(path)
+    if not source.is_file():
+        die(f"'{source.name}' does not exist in the workspace.")
+    name = args.name or source.stem
+    layer = QgsVectorLayer(str(source.resolve()), name, "ogr")
+    if not layer.isValid():
+        die(f"QGIS could not read '{source.name}'.",
+            "Processing outputs are usually .gpkg or .geojson.")
+    project.addMapLayer(layer)
+    project.write(str(path))
+    emit({"ok": True, "imported": name, "features": layer.featureCount(),
+          "from": source.name})
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """导出成 PDF / 工程包。PNG 用 render（它会自动框定范围）。"""
+    check_relative(args.file, args.output)
+    path, out = Path(args.file), Path(args.output)
+    suffix = out.suffix.lower()
+    if suffix in (".png", ".jpg", ".jpeg"):
+        die("use `render` for images - it frames the data automatically.",
+            f"qgis-map render {path.name} {out.name}")
+    if suffix == ".qgz":
+        project = open_project(path)
+        project.write(str(out))
+        emit({"ok": True, "exported": out.name})
+        return 0
+    if suffix != ".pdf":
+        die(f"cannot export to '{suffix}'.", "Supported: .pdf, .qgz (use render for images).")
+
+    # PDF：先渲成 PNG 再包成 PDF，避免手搭 layout 时 auto-extent 为零得到白图
+    temporary = Path(".render-for-pdf.png")
+    render_args = argparse.Namespace(file=args.file, output=str(temporary), width=2000,
+                                     label=None)
+    global JSON_OUTPUT
+    saved, JSON_OUTPUT = JSON_OUTPUT, False
+    try:
+        import io
+        from contextlib import redirect_stdout
+
+        with redirect_stdout(io.StringIO()):
+            cmd_render(render_args)
+    finally:
+        JSON_OUTPUT = saved
+    try:
+        from qgis.PyQt.QtGui import QImage
+        from qgis.PyQt.QtPrintSupport import QPrinter
+        from qgis.PyQt.QtGui import QPainter
+
+        image = QImage(str(temporary))
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setOutputFormat(QPrinter.PdfFormat)
+        printer.setOutputFileName(str(out))
+        painter = QPainter(printer)
+        rect = painter.viewport()
+        size = image.size()
+        size.scale(rect.size(), 1)  # KeepAspectRatio
+        painter.setViewport(rect.x(), rect.y(), size.width(), size.height())
+        painter.setWindow(image.rect())
+        painter.drawImage(0, 0, image)
+        painter.end()
+    finally:
+        temporary.unlink(missing_ok=True)
+    if not out.is_file():
+        die(f"could not write '{out.name}'.")
+    emit({"ok": True, "exported": out.name, "bytes": out.stat().st_size})
+    return 0
+
+
+def cmd_session(args: argparse.Namespace) -> int:
+    interesting = {".qgz", ".geojson", ".gpkg", ".csv", ".png", ".pdf", ".json", ".qml", ".wkt"}
+    files = [
+        {"file": p.name, "bytes": p.stat().st_size}
+        for p in sorted(Path(".").glob("*"))
+        if p.is_file() and p.suffix.lower() in interesting
+    ]
+    emit({"ok": True, "files": files})
+    return 0
+
+
+def main() -> int:
+    global JSON_OUTPUT
+    parser = argparse.ArgumentParser(prog="qgis-map", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--json", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("project")
+    p.add_argument("action", choices=["new", "info"])
+    p.add_argument("file")
+    p.add_argument("--title", default="")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_project)
+
+    p = sub.add_parser("layer")
+    p.add_argument("action", choices=["add", "list", "remove"])
+    p.add_argument("file")
+    p.add_argument("source", nargs="?")
+    p.add_argument("--name", default=None)
+    p.set_defaults(func=cmd_layer)
+
+    p = sub.add_parser("feature")
+    p.add_argument("action", choices=["add"])
+    p.add_argument("file")
+    p.add_argument("--layer", required=True)
+    p.add_argument("--wkt", required=True)
+    p.add_argument("--attr", action="append", metavar="NAME=VALUE")
+    p.add_argument("--geometry", default="Point", help="point / linestring / polygon")
+    p.set_defaults(func=cmd_feature)
+
+    p = sub.add_parser("basemap")
+    p.add_argument("file")
+    p.set_defaults(func=cmd_basemap)
+
+    p = sub.add_parser("render")
+    p.add_argument("file")
+    p.add_argument("output")
+    p.add_argument("--width", type=int, default=1600)
+    p.add_argument("--label", default=None, help="field name to label features with")
+    p.set_defaults(func=cmd_render)
+
+    p = sub.add_parser("process")
+    p.add_argument("action", choices=["list", "help", "run"])
+    p.add_argument("algorithm", nargs="?")
+    p.add_argument("--param", action="append", metavar="NAME=VALUE")
+    p.add_argument("--filter", default=None)
+    p.set_defaults(func=cmd_process)
+
+    p = sub.add_parser("import")
+    p.add_argument("file")
+    p.add_argument("source")
+    p.add_argument("--name", default=None)
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("export")
+    p.add_argument("file")
+    p.add_argument("output")
+    p.set_defaults(func=cmd_export)
+
+    sub.add_parser("session").set_defaults(func=cmd_session)
+
+    args = parser.parse_args()
+    JSON_OUTPUT = args.json
+    try:
+        return args.func(args)
+    except subprocess.TimeoutExpired:
+        die("QGIS did not finish in time.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

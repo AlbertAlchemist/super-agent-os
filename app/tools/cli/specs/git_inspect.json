@@ -1,0 +1,30 @@
+{
+  "slug": "git_inspect",
+  "name": "Git repository inspection",
+  "binary": "git",
+  "allowed_subcommands": [
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "rev-parse"
+  ],
+  "usage": "Read-only Git inspection for PR review and CI triage workflows.\nAllowed subcommands: status, log, diff, show, branch, rev-parse.\nExample:\n  status --short\n  log -n 10 --oneline\n  diff HEAD~1..HEAD --stat",
+  "timeout_seconds": 30,
+  "max_consecutive_calls": 15,
+  "max_output_chars": 16000,
+  "writable_extensions": [],
+  "deliverable_extensions": [
+    ".md",
+    ".txt",
+    ".diff",
+    ".patch"
+  ],
+  "blocked_deliverable_extensions": [],
+  "visual_extensions": [],
+  "importable_mimetypes": [],
+  "version_args": [
+    "--version"
+  ]
+}

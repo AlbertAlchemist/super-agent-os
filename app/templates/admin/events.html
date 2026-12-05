@@ -1,0 +1,84 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "事件驱动" %}
+{% block admin_body %}
+<h1>Super Agent · Router Inbox &amp; Ticket 看板</h1>
+<p class="muted">
+  常驻 LLM Router 批量读取 Inbox 事件（IM 群聊 / GitHub PR / CI / Worker 汇报），自动过滤噪音、直接回复或创建隔离 Ticket 交给并发 Worker 池执行，并由 Watchdog 监控超时自愈。
+</p>
+
+<div class="toolbar">
+  <span class="kind {{ 'kind-cli' if router_running else 'kind-mcp' }}">
+    常驻 Router：{{ "运行中" if router_running else "未启动" }} · 活跃 Worker：{{ active_workers }}
+  </span>
+  <form hx-post="/api/admin/events/simulate" hx-target="#sim-status" style="display:inline">
+    <input type="hidden" name="preset" value="im_noise">
+    <button type="submit">模拟 IM 闲聊噪音</button>
+  </form>
+  <form hx-post="/api/admin/events/simulate" hx-target="#sim-status" style="display:inline">
+    <input type="hidden" name="preset" value="im_mention">
+    <button class="primary" type="submit">模拟 IM 群聊需求</button>
+  </form>
+  <form hx-post="/api/admin/events/simulate" hx-target="#sim-status" style="display:inline">
+    <input type="hidden" name="preset" value="pr_comment">
+    <button class="primary" type="submit">模拟 PR 评论</button>
+  </form>
+  <form hx-post="/api/admin/events/simulate" hx-target="#sim-status" style="display:inline">
+    <input type="hidden" name="preset" value="ci_failure">
+    <button class="primary" type="submit">模拟 CI 失败</button>
+  </form>
+  <span id="sim-status"></span>
+</div>
+
+<h2>Worker Tickets（隔离并发工位）</h2>
+{% if not tickets %}
+<div class="empty">还没有派发任何 Ticket。</div>
+{% else %}
+<table class="grid">
+  <thead>
+    <tr><th>状态</th><th>标题</th><th>执行 Worker</th><th>绑定工具</th><th>隔离会话 / 结果</th><th>时间</th></tr>
+  </thead>
+  <tbody>
+  {% for t in tickets %}
+    <tr>
+      <td><code>{{ t.status }}</code></td>
+      <td>{{ t.title }}</td>
+      <td class="mono small">{{ t.agent_slug }}</td>
+      <td class="mono small">{{ (t.tools or [])|join(", ") or "—" }}</td>
+      <td class="small">
+        {% if t.conversation_id and t.conversation_id in conv_map %}
+          <a href="/?c={{ conv_map[t.conversation_id] }}">查看沙箱会话</a> ·
+        {% endif %}
+        <span class="muted">{{ (t.error or t.result_summary or "")[:120] }}</span>
+      </td>
+      <td class="muted small">{{ t.created_at.strftime("%m-%d %H:%M:%S") }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Router Inbox 事件流水（Batching）</h2>
+{% if not events %}
+<div class="empty">Inbox 为空。点击上方模拟按钮或向 <code>/api/events/webhooks/{github,im}</code> 发送事件。</div>
+{% else %}
+<table class="grid">
+  <thead>
+    <tr><th>状态</th><th>Batch</th><th>Router 决策</th><th>来源 / 类型</th><th>标题</th><th>触发者</th><th>结果</th><th>时间</th></tr>
+  </thead>
+  <tbody>
+  {% for ev in events %}
+    <tr>
+      <td><code>{{ ev.status }}</code></td>
+      <td class="mono small">{{ ev.batch_id or "—" }}</td>
+      <td class="mono small">{{ ev.router_action or "—" }}</td>
+      <td class="mono small">{{ ev.source }} / {{ ev.event_type }}</td>
+      <td>{{ ev.title }}</td>
+      <td class="muted small">{{ ev.actor }}</td>
+      <td class="small muted">{{ (ev.error or ev.result_summary or "")[:120] }}</td>
+      <td class="muted small">{{ ev.created_at.strftime("%m-%d %H:%M:%S") }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

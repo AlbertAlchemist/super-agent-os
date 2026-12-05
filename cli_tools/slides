@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""slides —— 用 python-pptx 做幻灯片。版式与配色固定在 deck_build.py 里。
+
+    slides --json outline                          打印一份带注释的示例 outline
+    slides --json build outline.yaml deck.pptx     生成 pptx
+    slides --json take drawio arch.png mermaid flow.png
+                                                   从别的工具沙箱取图（同一会话）
+    slides --json preview deck.pptx page2.png --slide 2
+    slides --json image deck.pptx --place slide=2,image=x.png
+
+这个工具存在的理由：用通用文档 harness 做出来的 pptx 每页只有两个无样式的框，
+LibreOffice 给它套上默认蓝底和 18pt Arial，图还会被静默丢掉。
+两个框改颜色是够不着的距离，所以幻灯片单独用 python-pptx 重做。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import yaml  # noqa: E402
+
+from deck_build import EXAMPLE_OUTLINE, OutlineError, build_deck  # noqa: E402
+from deck_common import ToolError, check_relative, die, render_page_png, take  # noqa: E402
+
+JSON_OUTPUT = False
+
+
+def emit(payload: dict) -> None:
+    if JSON_OUTPUT:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+
+
+def cmd_outline(args: argparse.Namespace) -> int:
+    print(EXAMPLE_OUTLINE)
+    return 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    check_relative(args.outline, args.output)
+    outline_path, out_path = Path(args.outline), Path(args.output)
+    if not outline_path.is_file():
+        raise ToolError(
+            f"'{outline_path.name}' does not exist in the workspace.",
+            "Write the outline with the _write function first; "
+            "`outline` prints a commented example.",
+        )
+    if out_path.suffix.lower() != ".pptx":
+        raise ToolError("build writes a .pptx file.")
+    try:
+        data = yaml.safe_load(outline_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ToolError(f"'{outline_path.name}' is not valid YAML: {exc}") from exc
+
+    try:
+        result = build_deck(data, out_path, Path("."))
+    except OutlineError as exc:
+        raise ToolError(str(exc), "Fix the outline and build again.") from exc
+
+    result["next"] = (
+        f"preview it: slides preview {out_path.name} page1.png --slide 1, "
+        f"then call the _show function on the PNG"
+    )
+    emit(result)
+    return 0
+
+
+def cmd_take(args: argparse.Namespace) -> int:
+    files = take(args.pairs)
+    emit({"ok": True, "took": files,
+          "next": "reference these by bare file name in the outline's `image:` key"})
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    result = render_page_png(Path(args.deck), Path(args.output), page=args.slide, dpi=args.dpi)
+    result["ok"] = True
+    result["next"] = "call the _show function on it and say what the slide actually looks like"
+    emit(result)
+    return 0
+
+
+def cmd_image(args: argparse.Namespace) -> int:
+    """把一张图塞进已经生成的 pptx 的某一页。"""
+    from pptx import Presentation
+    from pptx.util import Cm, Emu
+
+    check_relative(args.deck)
+    fields = {}
+    for chunk in args.place.split(","):
+        if "=" not in chunk:
+            raise ToolError(
+                f"--place expects slide=N,image=FILE, got '{args.place}'.",
+                "Example: --place slide=2,image=chart.png",
+            )
+        key, value = chunk.split("=", 1)
+        fields[key.strip()] = value.strip()
+    missing = {"slide", "image"} - set(fields)
+    if missing:
+        raise ToolError(f"--place is missing {', '.join(sorted(missing))}.")
+    check_relative(fields["image"])
+
+    deck_path, image_path = Path(args.deck), Path(fields["image"])
+    if not deck_path.is_file():
+        raise ToolError(f"'{deck_path.name}' does not exist in the workspace.")
+    if not image_path.is_file():
+        raise ToolError(f"'{image_path.name}' is not in the workspace.",
+                        "Use `take <tool> <file>` to bring it in from another tool first.")
+    try:
+        index = int(fields["slide"])
+    except ValueError as exc:
+        raise ToolError("slide= has to be a number, starting at 1.") from exc
+
+    presentation = Presentation(str(deck_path))
+    if index < 1 or index > len(presentation.slides):
+        raise ToolError(
+            f"slide {index} does not exist (the deck has {len(presentation.slides)} slides)."
+        )
+    slide = presentation.slides[index - 1]
+    picture = slide.shapes.add_picture(str(image_path), Cm(0), Cm(0))
+    max_w, max_h = Cm(14.0), Cm(9.0)
+    scale = min(max_w / picture.width, max_h / picture.height)
+    picture.width = Emu(int(picture.width * scale))
+    picture.height = Emu(int(picture.height * scale))
+    picture.left = Emu(int(presentation.slide_width - picture.width - Cm(2.2)))
+    picture.top = Emu(int((presentation.slide_height - picture.height) / 2))
+    presentation.save(str(deck_path))
+    emit({"ok": True, "deck": deck_path.name, "slide": index, "placed": image_path.name,
+          "note": "placed on the right half; re-run preview to check it does not clash"})
+    return 0
+
+
+def main() -> int:
+    global JSON_OUTPUT
+    parser = argparse.ArgumentParser(prog="slides", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--json", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("outline", help="print a commented example outline").set_defaults(func=cmd_outline)
+
+    p = sub.add_parser("build", help="build a .pptx from a YAML outline")
+    p.add_argument("outline")
+    p.add_argument("output")
+    p.set_defaults(func=cmd_build)
+
+    p = sub.add_parser("take", help="copy images from another tool's workspace (same conversation)")
+    p.add_argument("pairs", nargs="+", metavar="TOOL FILE")
+    p.set_defaults(func=cmd_take)
+
+    p = sub.add_parser("preview", help="render one slide to PNG")
+    p.add_argument("deck")
+    p.add_argument("output")
+    p.add_argument("--slide", type=int, default=1)
+    p.add_argument("--dpi", type=int, default=110)
+    p.set_defaults(func=cmd_preview)
+
+    p = sub.add_parser("image", help="place an image on an existing slide")
+    p.add_argument("deck")
+    p.add_argument("--place", required=True, metavar="slide=N,image=FILE")
+    p.set_defaults(func=cmd_image)
+
+    args = parser.parse_args()
+    JSON_OUTPUT = args.json
+    try:
+        return args.func(args)
+    except ToolError as exc:
+        die(exc)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

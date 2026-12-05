@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""office —— 用 LibreOffice 做 Word 文档和 Excel 表格。**只做文档和表格，不做幻灯片。**
+
+    office --json writer   report.md report.docx [--style style.css] [--title 标题]
+    office --json calc     data.csv book.xlsx [--sheet 销售额]
+    office --json document info report.docx
+    office --json style    print
+    office --json export   report.docx report.pdf
+    office --json preview  report.docx page1.png --page 1
+    office --json take     mermaid flow.png
+    office --json session
+
+幻灯片一律走 slides 工具：同一件事有两条路时模型一定会挑差的那条，
+所以这里根本不提供 impress 的入口。
+"""
+from __future__ import annotations
+
+import argparse
+import html as html_module
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from deck_common import (  # noqa: E402
+    ToolError,
+    check_relative,
+    die,
+    render_page_png,
+    soffice_convert,
+    take,
+)
+
+JSON_OUTPUT = False
+
+# HTML -> docx 必须**显式**指定输入过滤器，否则 LibreOffice 报一句
+# "Error: no export filter"，完全不提示是输入侧的问题。
+HTML_INFILTER = "HTML (StarWriter)"
+# CSV 导入必须**显式指定 UTF-8**（字符集代码 76），否则 LibreOffice 按系统默认解码，
+# 中日文全变成 `é˜¶æ®µ` 这样的乱码，而且转换本身是成功的、不会报任何错。
+# 字段依次是：分隔符(44=逗号)、引号(34=")、字符集(76=UTF-8)、起始行(1)
+CSV_INFILTER = "Text - txt - csv (StarCalc):44,34,76,1"
+WRITER_FILTERS = {
+    ".docx": "docx:MS Word 2007 XML",
+    ".odt": "odt",
+    ".pdf": "pdf",
+    ".txt": "txt",
+    ".html": "html",
+}
+CALC_FILTERS = {
+    ".xlsx": "xlsx:Calc MS Excel 2007 XML",
+    ".ods": "ods",
+    ".csv": "csv",
+    ".pdf": "pdf",
+    ".html": "html",
+}
+
+DEFAULT_CSS = """\
+body { font-family: "Noto Sans CJK SC", "Yu Gothic", Arial, sans-serif;
+       font-size: 11pt; color: #16202e; line-height: 1.55; }
+h1 { font-size: 22pt; color: #16202e; margin: 0 0 6pt; }
+h2 { font-size: 15pt; color: #1f6feb; margin: 16pt 0 4pt; }
+h3 { font-size: 12.5pt; color: #16202e; margin: 12pt 0 3pt; }
+p  { margin: 0 0 8pt; }
+ul, ol { margin: 0 0 8pt 18pt; }
+li { margin-bottom: 3pt; }
+blockquote { margin: 8pt 0 8pt 12pt; padding-left: 10pt;
+             border-left: 3px solid #1f6feb; color: #4c5666; }
+code { font-family: "DejaVu Sans Mono", monospace; font-size: 10pt; background: #f4f6fa; }
+pre  { font-family: "DejaVu Sans Mono", monospace; font-size: 9.5pt;
+       background: #f4f6fa; padding: 8pt; }
+table { border-collapse: collapse; margin: 8pt 0; }
+th { background: #eaf1fe; border: 1px solid #b9c6dd; padding: 4pt 8pt; text-align: left; }
+td { border: 1px solid #c8d0dd; padding: 4pt 8pt; }
+hr { border: none; border-top: 1px solid #c8d0dd; margin: 12pt 0; }
+"""
+
+
+def emit(payload: dict) -> None:
+    if JSON_OUTPUT:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+
+
+# ───────────────────────────────────────────── Markdown -> HTML
+def markdown_to_html(text: str) -> str:
+    """够用的 Markdown 子集：标题、列表、表格、引用、代码、加粗斜体、链接、分隔线。"""
+    lines = text.replace("\r\n", "\n").split("\n")
+    out: list[str] = []
+    index = 0
+    list_stack: list[str] = []
+
+    def close_lists(to: int = 0) -> None:
+        while len(list_stack) > to:
+            out.append(f"</{list_stack.pop()}>")
+
+    def inline(fragment: str) -> str:
+        escaped = html_module.escape(fragment)
+        escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+        escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+        escaped = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", escaped)
+        escaped = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r'<img src="\2" alt="\1"/>', escaped)
+        escaped = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', escaped)
+        return escaped
+
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+
+        if stripped.startswith("```"):
+            close_lists()
+            index += 1
+            block = []
+            while index < len(lines) and not lines[index].strip().startswith("```"):
+                block.append(html_module.escape(lines[index]))
+                index += 1
+            out.append("<pre>" + "\n".join(block) + "</pre>")
+            index += 1
+            continue
+
+        if not stripped:
+            close_lists()
+            index += 1
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            close_lists()
+            level = len(heading.group(1))
+            out.append(f"<h{level}>{inline(heading.group(2))}</h{level}>")
+            index += 1
+            continue
+
+        if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
+            close_lists()
+            out.append("<hr/>")
+            index += 1
+            continue
+
+        # GFM 表格
+        if "|" in stripped and index + 1 < len(lines) and re.fullmatch(
+            r"\s*\|?[\s:\-|]+\|?\s*", lines[index + 1]
+        ) and "-" in lines[index + 1]:
+            close_lists()
+            header = [c.strip() for c in stripped.strip("|").split("|")]
+            index += 2
+            rows = []
+            while index < len(lines) and "|" in lines[index]:
+                rows.append([c.strip() for c in lines[index].strip().strip("|").split("|")])
+                index += 1
+            out.append("<table><tr>" + "".join(f"<th>{inline(c)}</th>" for c in header) + "</tr>")
+            for row in rows:
+                out.append("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in row) + "</tr>")
+            out.append("</table>")
+            continue
+
+        if stripped.startswith(">"):
+            close_lists()
+            out.append(f"<blockquote>{inline(stripped.lstrip('> '))}</blockquote>")
+            index += 1
+            continue
+
+        bullet = re.match(r"^(\s*)([-*+]|\d+\.)\s+(.*)$", line)
+        if bullet:
+            depth = len(bullet.group(1)) // 2 + 1
+            tag = "ul" if bullet.group(2) in "-*+" else "ol"
+            while len(list_stack) > depth:
+                out.append(f"</{list_stack.pop()}>")
+            while len(list_stack) < depth:
+                out.append(f"<{tag}>")
+                list_stack.append(tag)
+            out.append(f"<li>{inline(bullet.group(3))}</li>")
+            index += 1
+            continue
+
+        close_lists()
+        out.append(f"<p>{inline(stripped)}</p>")
+        index += 1
+
+    close_lists()
+    return "\n".join(out)
+
+
+def wrap_html(body: str, css: str, title: str = "") -> str:
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<title>{html_module.escape(title)}</title><style>{css}</style></head>"
+        f"<body>{body}</body></html>"
+    )
+
+
+def soffice_with_filter(source: Path, target: Path, filter_spec: str, *,
+                        infilter: str | None = None) -> None:
+    binary = shutil.which("soffice")
+    if binary is None:
+        raise ToolError("LibreOffice ('soffice') is not installed in this environment.")
+    profile = Path(tempfile.mkdtemp(prefix=".soffice-", dir="."))
+    outdir = Path(tempfile.mkdtemp(prefix=".out-", dir="."))
+    try:
+        argv = [binary, f"-env:UserInstallation=file://{profile.resolve()}",
+                "--headless", "--norestore", "--nolockcheck"]
+        if infilter:
+            argv.append(f"--infilter={infilter}")
+        argv += ["--convert-to", filter_spec, "--outdir", str(outdir), str(source)]
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=170,
+                              stdin=subprocess.DEVNULL)
+        extension = filter_spec.split(":")[0]
+        produced = outdir / f"{source.stem}.{extension}"
+        if not produced.is_file():
+            detail = "\n".join(
+                line for line in (proc.stdout + proc.stderr).splitlines()
+                if line.strip() and "javaldx" not in line
+            )
+            hint = ""
+            if "no export filter" in detail.lower():
+                hint = ("LibreOffice could not pick a filter. This usually means the input "
+                        "module is wrong for this output format.")
+            raise ToolError(
+                f"LibreOffice could not produce '{target.name}'.",
+                (detail[:500] + "\n" + hint).strip(),
+            )
+        shutil.move(str(produced), str(target))
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(outdir, ignore_errors=True)
+
+
+# ─────────────────────────────────────────────────────── 子命令
+def cmd_writer(args: argparse.Namespace) -> int:
+    check_relative(args.source, args.output)
+    source, out = Path(args.source), Path(args.output)
+    if not source.is_file():
+        raise ToolError(f"'{source.name}' does not exist in the workspace.",
+                        "Write the Markdown or HTML source with the _write function first.")
+    filter_spec = WRITER_FILTERS.get(out.suffix.lower())
+    if filter_spec is None:
+        raise ToolError(f"writer cannot produce '{out.suffix}'.",
+                        f"Supported: {', '.join(sorted(WRITER_FILTERS))}")
+
+    css = DEFAULT_CSS
+    if args.style:
+        check_relative(args.style)
+        style_path = Path(args.style)
+        if not style_path.is_file():
+            raise ToolError(f"'{style_path.name}' does not exist in the workspace.",
+                            "Get a starting point with: office style print")
+        css = style_path.read_text(encoding="utf-8")
+
+    text = source.read_text(encoding="utf-8", errors="replace")
+    body = text if source.suffix.lower() in (".html", ".htm") else markdown_to_html(text)
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        staged = Path(tmp) / (out.stem + ".html")
+        staged.write_text(wrap_html(body, css, args.title or out.stem), encoding="utf-8")
+        soffice_with_filter(staged, out, filter_spec, infilter=HTML_INFILTER)
+
+    emit({"ok": True, "wrote": out.name, "bytes": out.stat().st_size, "from": source.name,
+          "next": f"preview it: office preview {out.name} page1.png --page 1"})
+    return 0
+
+
+def cmd_calc(args: argparse.Namespace) -> int:
+    check_relative(args.source, args.output)
+    source, out = Path(args.source), Path(args.output)
+    if not source.is_file():
+        raise ToolError(f"'{source.name}' does not exist in the workspace.",
+                        "Write the CSV with the _write function first.")
+    if source.suffix.lower() != ".csv":
+        raise ToolError("calc takes a .csv file as input.",
+                        "Write the data as CSV, then convert it here.")
+    filter_spec = CALC_FILTERS.get(out.suffix.lower())
+    if filter_spec is None:
+        raise ToolError(f"calc cannot produce '{out.suffix}'.",
+                        f"Supported: {', '.join(sorted(CALC_FILTERS))}")
+
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        # 工作表名字取自文件名，所以先把 CSV 复制成想要的名字
+        sheet_name = re.sub(r"[\\/:*?\[\]]", "_", args.sheet or source.stem)[:31]
+        staged = Path(tmp) / f"{sheet_name}.csv"
+        shutil.copyfile(source, staged)
+        produced = Path(tmp) / f"{sheet_name}{out.suffix}"
+        soffice_with_filter(staged, produced, filter_spec, infilter=CSV_INFILTER)
+        shutil.move(str(produced), str(out))
+
+    rows = sum(1 for _ in source.open(encoding="utf-8", errors="replace"))
+    emit({"ok": True, "wrote": out.name, "bytes": out.stat().st_size,
+          "sheet": args.sheet or source.stem, "rows": rows})
+    return 0
+
+
+def cmd_document(args: argparse.Namespace) -> int:
+    check_relative(args.file)
+    path = Path(args.file)
+    if not path.is_file():
+        raise ToolError(f"'{path.name}' does not exist in the workspace.")
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        tmpdir = Path(tmp)
+        try:
+            text_file = soffice_convert(path, "txt", tmpdir)
+            text = text_file.read_text(encoding="utf-8", errors="replace")
+        except ToolError:
+            text = ""
+    words = len(text.split())
+    preview = "\n".join(line for line in text.splitlines() if line.strip())[:1200]
+    emit({"ok": True, "file": path.name, "bytes": path.stat().st_size,
+          "characters": len(text), "words": words, "text_preview": preview})
+    return 0
+
+
+def cmd_style(args: argparse.Namespace) -> int:
+    print(DEFAULT_CSS)
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    check_relative(args.source, args.output)
+    source, out = Path(args.source), Path(args.output)
+    if not source.is_file():
+        raise ToolError(f"'{source.name}' does not exist in the workspace.")
+    suffix = out.suffix.lower()
+    filter_spec = WRITER_FILTERS.get(suffix) or CALC_FILTERS.get(suffix)
+    if filter_spec is None:
+        raise ToolError(f"cannot export to '{suffix}'.",
+                        f"Supported: {', '.join(sorted(set(WRITER_FILTERS) | set(CALC_FILTERS)))}")
+    if suffix in (".xlsx", ".ods", ".csv") and source.suffix.lower() in (".csv", ".xlsx", ".ods"):
+        filter_spec = CALC_FILTERS[suffix]
+    infilter = None
+    if source.suffix.lower() == ".csv":
+        infilter = CSV_INFILTER
+    elif source.suffix.lower() in (".html", ".htm"):
+        infilter = HTML_INFILTER
+    soffice_with_filter(source, out, filter_spec, infilter=infilter)
+    emit({"ok": True, "exported": out.name, "bytes": out.stat().st_size, "from": source.name})
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    result = render_page_png(Path(args.file), Path(args.output), page=args.page, dpi=args.dpi)
+    result["ok"] = True
+    result["next"] = "call the _show function on it and say what the page actually looks like"
+    emit(result)
+    return 0
+
+
+def cmd_take(args: argparse.Namespace) -> int:
+    emit({"ok": True, "took": take(args.pairs)})
+    return 0
+
+
+def cmd_session(args: argparse.Namespace) -> int:
+    interesting = {".docx", ".xlsx", ".odt", ".ods", ".pdf", ".csv", ".md", ".html", ".png", ".txt"}
+    files = [
+        {"file": p.name, "bytes": p.stat().st_size}
+        for p in sorted(Path(".").glob("*"))
+        if p.is_file() and p.suffix.lower() in interesting
+    ]
+    emit({"ok": True, "files": files})
+    return 0
+
+
+def main() -> int:
+    global JSON_OUTPUT
+    parser = argparse.ArgumentParser(prog="office", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--json", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("writer", help="Markdown or HTML -> docx / odt / pdf")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.add_argument("--style", default=None, help="a CSS file (see `style print`)")
+    p.add_argument("--title", default="")
+    p.set_defaults(func=cmd_writer)
+
+    p = sub.add_parser("calc", help="CSV -> xlsx / ods / pdf")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.add_argument("--sheet", default=None)
+    p.set_defaults(func=cmd_calc)
+
+    p = sub.add_parser("document", help="inspect a document (text, word count)")
+    p.add_argument("action", choices=["info"])
+    p.add_argument("file")
+    p.set_defaults(func=cmd_document)
+
+    p = sub.add_parser("style", help="print the default stylesheet so you can tweak it")
+    p.add_argument("action", choices=["print"], nargs="?", default="print")
+    p.set_defaults(func=cmd_style)
+
+    p = sub.add_parser("export", help="convert between formats")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("preview", help="render one page to PNG")
+    p.add_argument("file")
+    p.add_argument("output")
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--dpi", type=int, default=110)
+    p.set_defaults(func=cmd_preview)
+
+    p = sub.add_parser("take", help="copy an image from another tool's workspace")
+    p.add_argument("pairs", nargs="+", metavar="TOOL FILE")
+    p.set_defaults(func=cmd_take)
+
+    sub.add_parser("session", help="list the documents in this workspace").set_defaults(
+        func=cmd_session
+    )
+
+    args = parser.parse_args()
+    JSON_OUTPUT = args.json
+    try:
+        return args.func(args)
+    except ToolError as exc:
+        die(exc)
+    except subprocess.TimeoutExpired:
+        die(ToolError("LibreOffice did not finish in time.", "Try a smaller document."))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

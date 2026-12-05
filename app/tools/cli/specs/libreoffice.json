@@ -1,0 +1,72 @@
+{
+  "slug": "libreoffice",
+  "name": "Documents (Word, Excel)",
+  "binary": "/app/cli_tools/office",
+  "base_args": [
+    "--json"
+  ],
+  "allowed_subcommands": [
+    "document",
+    "writer",
+    "calc",
+    "style",
+    "export",
+    "session",
+    "take",
+    "preview"
+  ],
+  "usage": "Produce Word documents and Excel spreadsheets with LibreOffice.\nThis tool does documents and spreadsheets only. For slides use the slides tool.\n\n  writer report.md report.docx [--style style.css] [--title \"标题\"]\n        Markdown (or HTML) in, .docx / .odt / .pdf out. Write the Markdown with the _write\n        function first. Supported Markdown: # headings, **bold**, *italic*, `code`, fenced\n        code blocks, - and 1. lists (nested by two spaces), > quotes, --- rules, links,\n        and GitHub style | tables |.\n  calc data.csv book.xlsx [--sheet 销售額]\n        CSV in, .xlsx / .ods / .pdf out. Write the CSV with the _write function first.\n        One CSV is one sheet; the sheet takes its name from --sheet.\n  document info report.docx      word count and a text preview of what is really inside\n  style print                    print the default CSS so you can tweak fonts and colours\n  export report.docx report.pdf  convert between formats\n  preview report.docx p1.png --page 1    render one page to PNG\n  take mermaid flow.png          copy an image in from another tool (same conversation)\n  session                        list the documents in this workspace\n\nNotes:\n- Reference images in the Markdown with ![](name.png) after bringing them in with `take`.\n- Before delivering, `preview` the first page and call the _show function on it: a document\n  that converts without errors can still look wrong.\n- Deliver the .docx / .xlsx. Add a .pdf when the user wants something to send on.",
+  "timeout_seconds": 180,
+  "max_consecutive_calls": 45,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".md",
+    ".html",
+    ".htm",
+    ".csv",
+    ".txt",
+    ".css"
+  ],
+  "deliverable_extensions": [
+    ".docx",
+    ".xlsx",
+    ".pdf",
+    ".odt",
+    ".ods",
+    ".csv",
+    ".html",
+    ".txt",
+    ".png"
+  ],
+  "blocked_deliverable_extensions": [
+    ".json"
+  ],
+  "visual_extensions": [
+    ".png"
+  ],
+  "importable_mimetypes": [
+    "image/*",
+    "text/csv",
+    "text/markdown",
+    "text/plain",
+    "text/html",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet"
+  ],
+  "env": {
+    "AGENTOS_WORKSPACE_ROOT": "/workspaces"
+  },
+  "mimetypes": {
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".csv": "text/csv",
+    ".html": "text/html"
+  },
+  "version_args": [
+    "--help"
+  ]
+}

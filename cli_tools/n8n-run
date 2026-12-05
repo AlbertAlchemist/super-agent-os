@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""n8n-run —— 把 n8n 的三步收成两步，并把 3.4 KB 噪声变成一段报告。
+
+    n8n-run run   flow.yaml     校验 → 补 id → 导入 → 执行 → 只打印状态和每个节点的产出
+    n8n-run check flow.yaml     只校验，逐条指出问题
+    n8n-run list                本会话导入过哪些 workflow
+
+原生 CLI 的现状（实测 n8n 2.35.4）：
+  - `execute --file` 已废弃；只能 import:workflow --input=x.json 再 execute --id=<id>
+  - workflow **必须有顶层 id**，否则 `SQLITE_CONSTRAINT: NOT NULL constraint failed:
+    workflow_entity.id`
+  - stdout 里混着 migration 日志和 "Failed to load Custom API options" 之类的噪声，
+    JSON 从第一个 `{` 开始；把日志级别调到 error/silent 会**连结果一起吞掉**，
+    所以保持默认级别、自己解析
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+# 这些是实测能用的节点类型和 typeVersion
+KNOWN_NODES = {
+    "n8n-nodes-base.manualTrigger": 1,
+    "n8n-nodes-base.code": 2,
+    "n8n-nodes-base.set": 3,
+    "n8n-nodes-base.if": 2,
+    "n8n-nodes-base.httpRequest": 4,
+    "n8n-nodes-base.splitInBatches": 3,
+    "n8n-nodes-base.noOp": 1,
+    "n8n-nodes-base.scheduleTrigger": 1,
+}
+TRIGGER_HINTS = ("trigger", "webhook", "cron", "interval")
+MAX_ITEM_CHARS = 1200
+NODE22 = "/opt/node22/bin"
+
+
+def die(message: str, hint: str = "") -> None:
+    print(f"Error: {message}", file=sys.stderr)
+    if hint:
+        print(hint, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_relative(path: str) -> None:
+    if path and (path.startswith(("/", "~")) or ".." in Path(path).parts):
+        die(f"'{path}' is not a bare relative file name.",
+            "Everything happens in the current workspace directory.")
+
+
+def n8n_env() -> dict[str, str]:
+    """PATH 必须把 /opt/node22/bin 放最前面。
+
+    n8n 的 bin 脚本 shebang 是 `#!/usr/bin/env node`，PATH 里没有 node22 就落到
+    系统的 Node 18，于是报 "Your Node.js version 18.20.4 is currently not supported"。
+    **注意 `n8n --version` 会骗人**：它在引擎检查之前就返回，跑在 Node 18 上也照样打印版本号。
+    """
+    env = dict(os.environ)
+    env["PATH"] = NODE22 + ":" + env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("N8N_USER_FOLDER", str(Path.cwd() / ".n8n"))
+    env.setdefault("N8N_DIAGNOSTICS_ENABLED", "false")
+    env.setdefault("N8N_VERSION_NOTIFICATIONS_ENABLED", "false")
+    env.setdefault("N8N_TEMPLATES_ENABLED", "false")
+    env.setdefault("DB_SQLITE_POOL_SIZE", "1")
+    env.setdefault("N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS", "false")
+    return env
+
+
+def run_n8n(args: list[str], *, timeout: int = 240) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["n8n", *args], capture_output=True, text=True, timeout=timeout,
+        env=n8n_env(), stdin=subprocess.DEVNULL,
+    )
+
+
+# ────────────────────────────────────────────────── 读取与校验
+def load_workflow(path: Path) -> dict:
+    if not path.is_file():
+        die(f"'{path.name}' does not exist in the workspace.",
+            "Write the workflow with the _write function first (YAML is much easier than JSON).")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        if path.suffix.lower() in (".yaml", ".yml"):
+            data = yaml.safe_load(text)
+        else:
+            data = json.loads(text)
+    except yaml.YAMLError as exc:
+        die(f"'{path.name}' is not valid YAML: {exc}")
+    except json.JSONDecodeError as exc:
+        die(f"'{path.name}' is not valid JSON: {exc}",
+            "Write the workflow as YAML instead - nested JSON needs escaping and breaks easily.")
+    if not isinstance(data, dict):
+        die(f"'{path.name}' should contain a mapping with 'name', 'nodes' and 'connections'.")
+    return data
+
+
+def validate(data: dict) -> list[str]:
+    problems: list[str] = []
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        return ["The workflow has no 'nodes' list. A workflow needs at least a trigger node."]
+
+    names: list[str] = []
+    for index, node in enumerate(nodes):
+        where = f"node #{index + 1}"
+        if not isinstance(node, dict):
+            problems.append(f"{where} is not a mapping.")
+            continue
+        name = node.get("name")
+        if not name:
+            problems.append(f"{where} has no 'name'.")
+        else:
+            where = f"node '{name}'"
+            if name in names:
+                problems.append(f"two nodes are both called '{name}'; names have to be unique.")
+            names.append(name)
+        node_type = node.get("type")
+        if not node_type:
+            problems.append(f"{where} has no 'type'.")
+        elif node_type not in KNOWN_NODES:
+            problems.append(
+                f"{where} uses type '{node_type}', which is not available here. "
+                f"Usable types: {', '.join(sorted(KNOWN_NODES))}. "
+                f"There are no credentials in this environment, so Slack / Google / database "
+                f"nodes cannot work."
+            )
+        elif node.get("typeVersion") not in (None, KNOWN_NODES[node_type]):
+            problems.append(
+                f"{where} has typeVersion {node.get('typeVersion')}, but this build expects "
+                f"{KNOWN_NODES[node_type]} for {node_type}. Parameter shapes changed between "
+                f"versions: a wrong one silently produces an empty item."
+            )
+        if "position" not in node:
+            problems.append(f"{where} has no 'position' (use [x, y], e.g. [0, 0]).")
+
+    if not any(
+        any(hint in str(node.get("type", "")).lower() for hint in TRIGGER_HINTS)
+        for node in nodes if isinstance(node, dict)
+    ):
+        problems.append(
+            "The workflow has no trigger node, so n8n has nothing to start from. "
+            "Add a node of type n8n-nodes-base.manualTrigger."
+        )
+
+    connections = data.get("connections") or {}
+    if not isinstance(connections, dict):
+        problems.append("'connections' has to be a mapping of source node name -> outputs.")
+    else:
+        for source, outputs in connections.items():
+            if source not in names:
+                problems.append(
+                    f"connections has an entry for '{source}', but there is no node with that "
+                    f"name. Connections are keyed by node NAME, not by id."
+                )
+            for group in (outputs or {}).get("main", []) or []:
+                for link in group or []:
+                    target = (link or {}).get("node")
+                    if target and target not in names:
+                        problems.append(
+                            f"'{source}' connects to '{target}', which does not exist. "
+                            f"Existing node names: {', '.join(names)}."
+                        )
+    if len(nodes) > 1 and not connections:
+        problems.append(
+            "There are several nodes but no connections, so only the trigger will run. "
+            "Wire them up in 'connections'."
+        )
+    return problems
+
+
+def ensure_id(data: dict, path: Path) -> str:
+    """workflow 必须有顶层 id，否则 sqlite NOT NULL 报错。"""
+    existing = str(data.get("id") or "").strip()
+    if existing:
+        return existing
+    base = re.sub(r"[^A-Za-z0-9]", "", str(data.get("name") or path.stem))[:10] or "workflow"
+    digest = hashlib.sha1((data.get("name") or path.stem).encode()).hexdigest()[:6]
+    data["id"] = f"{base}{digest}"
+    return data["id"]
+
+
+# ─────────────────────────────────────────────── 输出解析
+def extract_json(text: str) -> dict | None:
+    """从混着日志的 stdout 里挖出 JSON：从第一个 { 开始做括号配平。"""
+    start = text.find("{")
+    while start != -1:
+        depth, in_string, escaped = 0, False, False
+        for index in range(start, len(text)):
+            ch = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start:index + 1])
+                    except json.JSONDecodeError:
+                        break
+        start = text.find("{", start + 1)
+    return None
+
+
+def summarize_run(data: dict, workflow: dict, workflow_id: str) -> str:
+    name = workflow.get("name") or workflow_id
+    status = data.get("status") or ("success" if data.get("finished") else "unknown")
+    lines = [f"Workflow '{name}' ({workflow_id}) finished with status: {status}"]
+
+    run_data = (((data.get("data") or {}).get("resultData") or {}).get("runData") or {})
+    types = {n.get("name"): n.get("type", "?") for n in workflow.get("nodes", []) if isinstance(n, dict)}
+
+    for node_name, runs in run_data.items():
+        node_type = types.get(node_name, "?")
+        items: list = []
+        for run in runs or []:
+            for branch in ((run.get("data") or {}).get("main") or []):
+                for item in branch or []:
+                    if isinstance(item, dict) and "json" in item:
+                        items.append(item["json"])
+        lines.append(f"  {node_name} ({node_type}) -> {len(items)} item(s)")
+        for item in items[:5]:
+            text = json.dumps(item, ensure_ascii=False)
+            if len(text) > MAX_ITEM_CHARS:
+                text = text[:MAX_ITEM_CHARS] + f"… (+{len(text) - MAX_ITEM_CHARS} chars)"
+            lines.append(f"    {text}")
+        if len(items) > 5:
+            lines.append(f"    … and {len(items) - 5} more item(s)")
+
+    error = (data.get("data") or {}).get("resultData", {}).get("error")
+    if error:
+        lines.append(f"  error: {error.get('message') or error}")
+        node = error.get("node") or {}
+        if node.get("name"):
+            lines.append(f"  failing node: {node.get('name')}")
+        if "Cannot read properties of undefined" in str(error.get("message", "")):
+            lines.append(
+                "  hint: that message usually means the previous node produced an empty item. "
+                "A Set node with the wrong typeVersion parameter shape does exactly this - "
+                "use a Code node with `return rows.map(r => ({json: r}))` instead."
+            )
+    return "\n".join(lines)
+
+
+def clean_noise(text: str) -> str:
+    noise = re.compile(
+        r"migration|Migrations in progress|No encryption key|Failed to load Custom API|"
+        r"permission|deprecat|n8n ready|Editor is now accessible|Version:|^\s*$",
+        re.I,
+    )
+    return "\n".join(line for line in text.splitlines() if line.strip() and not noise.search(line))
+
+
+# ─────────────────────────────────────────────────────── 子命令
+def cmd_check(args: argparse.Namespace) -> int:
+    check_relative(args.workflow)
+    path = Path(args.workflow)
+    data = load_workflow(path)
+    problems = validate(data)
+    if problems:
+        print(f"'{path.name}' is not runnable yet:", file=sys.stderr)
+        for index, problem in enumerate(problems, 1):
+            print(f"  {index}. {problem}", file=sys.stderr)
+        return 1
+    node_list = ", ".join(
+        f"{n.get('name')} ({n.get('type')})" for n in data.get("nodes", []) if isinstance(n, dict)
+    )
+    print(f"'{path.name}' looks runnable.")
+    print(f"  workflow id: {ensure_id(data, path)}")
+    print(f"  nodes: {node_list}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    check_relative(args.workflow)
+    path = Path(args.workflow)
+    data = load_workflow(path)
+
+    problems = validate(data)
+    if problems:
+        print(f"Refused to run '{path.name}':", file=sys.stderr)
+        for index, problem in enumerate(problems, 1):
+            print(f"  {index}. {problem}", file=sys.stderr)
+        print("\nFix the workflow file and run it again.", file=sys.stderr)
+        return 1
+
+    workflow_id = ensure_id(data, path)
+    data.setdefault("name", path.stem)
+    data.setdefault("active", False)
+    data.setdefault("settings", {})
+
+    import_file = Path(f".n8n-import-{workflow_id}.json")
+    import_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    try:
+        proc = run_n8n(["import:workflow", f"--input={import_file}"])
+        if proc.returncode != 0 or "Successfully imported" not in (proc.stdout + proc.stderr):
+            detail = clean_noise(proc.stderr + proc.stdout)
+            hint = ""
+            if "NOT NULL constraint failed: workflow_entity.id" in detail:
+                hint = "The workflow needs a top-level 'id'. (This tool normally adds one.)"
+            die(f"n8n could not import '{path.name}'.", (detail[:800] + "\n" + hint).strip())
+
+        proc = run_n8n(["execute", f"--id={workflow_id}", "--rawOutput"])
+        combined = proc.stdout + "\n" + proc.stderr
+        result = extract_json(combined)
+        if result is None:
+            die(
+                f"n8n ran but produced no parsable result for '{path.name}'.",
+                clean_noise(combined)[:800],
+            )
+        print(summarize_run(result, data, workflow_id))
+        status = result.get("status")
+        if status and status != "success":
+            return 1
+        return 0
+    finally:
+        import_file.unlink(missing_ok=True)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    proc = run_n8n(["list:workflow"])
+    rows = [
+        line.strip() for line in (proc.stdout or "").splitlines()
+        if line.strip() and "|" in line
+    ]
+    if not rows:
+        print("No workflows have been imported in this workspace yet.")
+        return 0
+    print("Workflows imported in this workspace:")
+    for row in rows:
+        print(f"  {row}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="n8n-run", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("run", help="validate, import and execute a workflow")
+    p.add_argument("workflow")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("check", help="validate a workflow without running it")
+    p.add_argument("workflow")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("list", help="list workflows imported in this workspace")
+    p.set_defaults(func=cmd_list)
+
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except subprocess.TimeoutExpired:
+        die("n8n did not finish in time.", "Simplify the workflow or reduce the amount of data.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

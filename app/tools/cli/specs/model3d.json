@@ -1,0 +1,57 @@
+{
+  "slug": "model3d",
+  "name": "3D models (OpenSCAD)",
+  "binary": "/app/cli_tools/model3d",
+  "allowed_subcommands": [
+    "render",
+    "preview",
+    "info",
+    "convert"
+  ],
+  "usage": "Design 3D printable parts by writing OpenSCAD source, then let this tool build and\ncheck the geometry. Write parametric OpenSCAD - do NOT hand-write vertex or face lists.\n\nFour subcommands:\n  render  part.scad part.3mf [-D name=value ...]   compile, and CHECK PRINTABILITY\n  preview part.scad look.png [--views 4]           labelled iso / iso-back / front / top sheet\n  info    part.3mf                                 triangles, size, bounding box, watertightness\n  convert part.3mf part.stl                        format conversion (always triangulated)\n\n`render` refuses to write the file when the geometry is not printable, and tells you what to\nchange. The three things it checks:\n  - the model must be ONE connected solid (parts that only touch, or float apart, are refused;\n    make them overlap by a fraction of a millimetre so CSG treats them as one body)\n  - the surface must be 2-manifold (no open edges, no edge shared by 3+ faces)\n  - the model must sit exactly on the print bed, lowest point at z=0\nA refusal is information, not a stop sign: read it, fix the .scad, run render again.\n\nA standard library is on the include path. `include <stdlib.scad>` gives you modules that\nalready sit on z=0 and already overlap their seams - use them instead of raw primitives:\n  plate(size)                       flat plate on the bed\n  rounded_plate(size, r)            plate with rounded vertical edges\n  leaning_plate(size, angle)        tilted panel whose foot still touches the bed\n  lip(length, height, thickness)    raised edge along a plate\n  fillet(length, r)                 quarter-round transition in an inside corner\n  gusset(w, h, thickness)           triangular stiffening rib\n  screw_hole(d, depth, head_d)      through hole, optional countersink   (use in difference())\n  slot_cutter(length, width, depth) rounded slot                        (use in difference())\n  hole_ring(count, radius, d)       ring of evenly spaced holes          (use in difference())\n  wall_holes(d_outer, height, ...)  holes around a cylinder wall         (use in difference())\n  tube(d_outer, height, wall)       hollow cylinder\n  cup(d_outer, height, wall, floor) cup / pen holder: walls plus a floor\n  plaque(text, size, text_size)     rounded tag with RAISED text (key fobs, labels)\n  gear(teeth, module_size, thickness, bore)   spur gear\nEPS = 0.01 is defined for seam overlap.\n\nGive real dimensions in millimetres. If the user does not say how big something is, pick\nsensible numbers and say what you picked. Details only exist if you model them: a 5 mm\nhanging hole is there only if you actually cut it.\n\nWorkflow that works:\n  1. _write part.scad\n  2. render part.scad part.3mf      -- fix and repeat until the checks pass\n  3. preview part.scad look.png\n  4. _show look.png                 -- say what the four views actually show\n  5. _deliver part.3mf              (deliver the .scad too if the user may want to edit it)",
+  "timeout_seconds": 300,
+  "max_consecutive_calls": 40,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".scad",
+    ".json"
+  ],
+  "deliverable_extensions": [
+    ".3mf",
+    ".stl",
+    ".obj",
+    ".ply",
+    ".gltf",
+    ".glb",
+    ".off",
+    ".png",
+    ".scad"
+  ],
+  "blocked_deliverable_extensions": [
+    ".json"
+  ],
+  "visual_extensions": [
+    ".png"
+  ],
+  "env": {
+    "OPENSCADPATH": "/app/cli_tools/scad_lib"
+  },
+  "mimetypes": {
+    ".3mf": "model/3mf",
+    ".stl": "model/stl",
+    ".obj": "model/obj",
+    ".ply": "model/ply",
+    ".gltf": "model/gltf+json",
+    ".glb": "model/gltf-binary",
+    ".scad": "text/plain"
+  },
+  "importable_mimetypes": [
+    "model/*",
+    "application/vnd.ms-3mfdocument",
+    "application/zip",
+    "application/octet-stream"
+  ],
+  "version_args": [
+    "--help"
+  ]
+}

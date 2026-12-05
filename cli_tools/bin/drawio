@@ -1,0 +1,8 @@
+#!/bin/sh
+# draw.io 是 Electron 应用：以 root 跑必须 --no-sandbox，导出 PNG 也需要 X display。
+# 这两件事是容器的事实，不该让调用方操心。
+#
+# **绝对不要加 --disable-gpu**（实测）：draw.io 的 CLI 只从位置参数里过滤掉
+# `--no-sandbox` 这一个开关，别的 Chromium 开关会被当成输入文件名，
+# 于是任何导出都报 `Error: input file/directory not found`。
+exec xvfb-run -a /opt/drawio/drawio --no-sandbox "$@"

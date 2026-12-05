@@ -1,0 +1,44 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "行动历史" %}
+{% block admin_body %}
+<h1><a href="/admin/actions" class="muted">行动历史</a> /
+    <a href="/admin/actions/{{ user }}" class="muted">{{ user }}</a> /
+    {{ conversation.title or "(无标题)" }}</h1>
+<p class="muted small">{{ conversation.uuid }} · 模型 {{ conversation.model }} · 共 {{ message_count }} 条消息</p>
+
+{% if not events %}
+<div class="empty">这个会话里没有工具调用。</div>
+{% else %}
+<table class="grid">
+  <thead><tr><th>时间</th><th>软件</th><th>动作</th><th>参数</th><th>结果</th><th>产物</th></tr></thead>
+  <tbody>
+  {% for e in events %}
+    <tr class="{{ 'row-failed' if e.failed }}">
+      <td class="muted small nowrap">{{ e.time.strftime("%m-%d %H:%M:%S") }}</td>
+      <td class="small">{{ e.software }}</td>
+      <td><code>{{ e.action }}</code></td>
+      <td class="small">
+        <details><summary class="muted">{{ e.args[:60] }}{{ "…" if e.args|length > 60 }}</summary>
+          <pre>{{ e.args }}</pre></details>
+      </td>
+      <td class="small">
+        {% if e.failed %}<span class="badge-fail">失败</span>{% else %}<span class="badge-ok">成功</span>{% endif %}
+        <details><summary class="muted">{{ e.result[:60] }}{{ "…" if e.result|length > 60 }}</summary>
+          <pre>{{ e.result[:4000] }}</pre></details>
+      </td>
+      <td class="small">
+        {% for att in e.artifacts %}
+          <a href="/api/attachments/{{ att.uuid }}" download>{{ att.filename }}</a>
+          <span class="muted">({{ att.mimetype }})</span><br>
+        {% else %}<span class="muted">—</span>{% endfor %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted small">
+  产物挂在 <code>_deliver</code> 之后**紧邻的下一条** created_by_tool 消息上，
+  不是那条 tool 消息本身（它的内容只有一句 Success）。
+</p>
+{% endif %}
+{% endblock %}

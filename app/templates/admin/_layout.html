@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ page_title|default("管理后台") }} · Super Agent OS{% endblock %}
+{% block body_class %}admin-page{% endblock %}
+{% block head %}
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/admin.js" defer></script>
+{% endblock %}
+{% block body %}
+<div class="admin-shell">
+  <nav class="admin-nav">
+    <div class="brand">Super Agent OS <span class="muted">管理</span></div>
+    <a href="/admin/tools" class="{{ 'active' if active == 'tools' }}">工具管理</a>
+    <a href="/admin/events" class="{{ 'active' if active == 'events' }}">事件驱动</a>
+    <a href="/admin/agents" class="{{ 'active' if active == 'agents' }}">常驻 Agent</a>
+    <a href="/admin/software" class="{{ 'active' if active == 'software' }}">软件管理</a>
+    <a href="/admin/files" class="{{ 'active' if active == 'files' }}">文件管理</a>
+    <a href="/admin/actions" class="{{ 'active' if active == 'actions' }}">行动历史</a>
+    <a href="/admin/skills" class="{{ 'active' if active == 'skills' }}">技能管理</a>
+    <div class="spacer"></div>
+    <a href="/">← 聊天</a>
+    <form method="post" action="/admin/logout"><button class="linkish">退出</button></form>
+  </nav>
+  <main class="admin-main">
+    {% block admin_body %}{% endblock %}
+  </main>
+</div>
+{% endblock %}

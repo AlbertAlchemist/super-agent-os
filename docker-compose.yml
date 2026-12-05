@@ -1,0 +1,28 @@
+name: agentos
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: ${AGENTOS_BUILD_TARGET:-full}
+    image: agentos:${AGENTOS_BUILD_TARGET:-full}
+    ports:
+      - "8080:8080"
+    volumes:
+      # 开发时 bind mount：改 spec / 包装脚本立刻生效。
+      # 装新的系统二进制或 pip 包必须重新 build（见 spec/10-packaging.md）。
+      - ./:/app
+      - agentos-data:/data
+      - agentos-ws:/workspaces
+    env_file:
+      - .env
+    extra_hosts:
+      # computer use 桥跑在宿主 macOS 上
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["/app/docker/entrypoint.sh"]
+    restart: unless-stopped
+
+volumes:
+  agentos-data:
+  agentos-ws:

@@ -1,0 +1,88 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "工具管理" %}
+{% block admin_body %}
+<h1>工具管理</h1>
+<p class="muted">三类工具（CLI / MCP / computer use）的总表。改 spec 保存时会校验，校验不过不许保存。</p>
+
+<div class="toolbar">
+  <button class="primary" hx-post="/api/admin/tools/reload" hx-target="#reload-status">重新加载</button>
+  <span id="reload-status"></span>
+</div>
+
+{% for warning in overlaps %}
+<div class="status warn-box">⚠ {{ warning }}</div>
+{% endfor %}
+
+{% if not views %}
+<div class="empty">
+  还没有上架任何工具。用下面的表单粘一份 spec JSON，或者在容器里跑
+  <code>python scripts/register_tool.py --file app/tools/cli/specs/&lt;name&gt;.json</code>。
+</div>
+{% else %}
+<table class="grid">
+  <thead>
+    <tr><th>slug</th><th>类型</th><th>名称</th><th>binary / url</th>
+        <th>暴露的函数</th><th>启用</th><th>更新时间</th></tr>
+  </thead>
+  <tbody>
+  {% for v in views %}
+    <tr>
+      <td><code>{{ v.tool.slug }}</code></td>
+      <td><span class="kind kind-{{ v.tool.kind }}">{{ v.tool.kind }}</span></td>
+      <td>{{ v.tool.name }}</td>
+      <td class="muted mono small">{{ v.detail or "—" }}</td>
+      <td class="small">
+        {% if v.functions %}
+          <details><summary>{{ v.functions|length }} 个</summary>
+            {% for fn in v.functions %}<div class="mono">{{ fn }}</div>{% endfor %}
+          </details>
+        {% else %}
+          <span class="error">0 个</span>
+        {% endif %}
+      </td>
+      <td class="toggle-wrap">{% with tool = v.tool %}{% include "admin/_toggle.html" %}{% endwith %}</td>
+      <td class="muted small">{{ v.tool.updated_at.strftime("%m-%d %H:%M") }}</td>
+    </tr>
+    <tr class="spec-row">
+      <td colspan="7">
+        <details>
+          <summary class="muted">编辑 spec</summary>
+          <form hx-post="/api/admin/tools/{{ v.tool.uuid }}/spec" hx-target="next .spec-status">
+            <textarea name="spec" rows="14" spellcheck="false">{{ v.spec_json }}</textarea>
+            <div class="row">
+              <button class="primary" type="submit">保存并校验</button>
+              <span class="spec-status"></span>
+            </div>
+          </form>
+        </details>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>上架一个新工具</h2>
+<div class="two-col">
+  <form hx-post="/api/admin/tools" hx-target="#new-cli-status" class="card">
+    <h3>CLI 工具</h3>
+    <input type="hidden" name="kind" value="cli">
+    <p class="muted small">粘一份 spec JSON。字段见 <code>spec/04-cli-adapter.md</code>。</p>
+    <textarea name="spec" rows="10" spellcheck="false"
+      placeholder='{"slug": "ffprobe", "name": "Media file inspection", "binary": "ffprobe"}'></textarea>
+    <div class="row"><button class="primary" type="submit">上架</button>
+      <span id="new-cli-status"></span></div>
+  </form>
+
+  <form hx-post="/api/admin/tools" hx-target="#new-mcp-status" class="card">
+    <h3>MCP server</h3>
+    <input type="hidden" name="kind" value="mcp">
+    <input name="slug" placeholder="slug（如 exa）">
+    <input name="name" placeholder="显示名">
+    <input name="url" placeholder="https://mcp.example.com/mcp">
+    <input name="token" placeholder="token（可空）">
+    <div class="row"><button class="primary" type="submit">上架</button>
+      <span id="new-mcp-status"></span></div>
+  </form>
+</div>
+{% endblock %}

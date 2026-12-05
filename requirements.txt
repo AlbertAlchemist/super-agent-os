@@ -1,0 +1,13 @@
+# 规格 10-packaging.md 点名的依赖，不多不少。
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+jinja2==3.1.5
+python-multipart==0.0.20
+sqlalchemy==2.0.36
+alembic==1.14.0
+anthropic==0.125.0
+requests==2.32.3
+pillow==11.1.0
+python-pptx==1.0.2
+pyyaml==6.0.2
+cachetools==5.5.0

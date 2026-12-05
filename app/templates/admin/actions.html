@@ -1,0 +1,21 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "行动历史" %}
+{% block admin_body %}
+<h1>行动历史</h1>
+<p class="muted">谁、什么时候、让 agent 用哪个软件做了什么、产出了什么文件。数据全部从 message 表读，没有专用表。</p>
+
+<table class="grid">
+  <thead><tr><th>用户</th><th>会话数</th><th>工具调用次数</th><th>最近活动</th></tr></thead>
+  <tbody>
+  {% for u in users %}
+    <tr>
+      <td><a href="/admin/actions/{{ u.name }}">{{ u.name }}</a></td>
+      <td>{{ u.conversations }}</td>
+      <td>{{ u.tool_calls }}</td>
+      <td class="muted">{{ u.last_active.strftime("%Y-%m-%d %H:%M") if u.last_active else "还没有活动" }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted small">单机单组织，所以只有一个本地账号。</p>
+{% endblock %}

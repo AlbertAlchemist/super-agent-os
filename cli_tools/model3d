@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+# shebang 必须是 env python3：写死 /usr/bin/python3 会掉到 Debian 的 python，import 不到 PIL。
+"""model3d —— 用 OpenSCAD 做参数化建模，工具替模型把关几何。
+
+    model3d render  src.scad out.3mf [-D name=value ...] [--allow-multi-part]
+    model3d preview src.scad out.png [--views 4] [--size 1200x900]
+    model3d info    model.3mf
+    model3d convert in.3mf out.stl
+
+这个工具存在的理由：只给模型一个 assimp 的话，它唯一能做的是手写顶点，
+所有结果的上限就是一个盒子。包一层 OpenSCAD，它才有真正的建模语言；
+而几何能不能打印，由这里的检查负责，模型只负责设计。
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+SCAD = "openscad"
+ASSIMP = "assimp"
+Z_TOLERANCE = 0.05      # 距离打印床多远算「没坐在床上」
+VERTEX_QUANT = 1e-4     # 顶点合并的量化精度（OpenSCAD 输出的浮点不会完全相等）
+
+# assimp 能导出的格式（实测 assimp listexport）。注意**没有 off**。
+ASSIMP_EXPORT = {
+    ".3mf": "3mf", ".stl": "stlb", ".obj": "obj", ".ply": "plyb",
+    ".gltf": "gltf2", ".glb": "glb2", ".dae": "collada", ".x3d": "x3d", ".fbx": "fbx",
+}
+# OpenSCAD 自己就能直接导出的格式
+SCAD_DIRECT = {".stl", ".off", ".amf", ".3mf", ".csg", ".dxf", ".svg", ".pdf", ".png"}
+
+VIEWS = [
+    ("iso", "0,0,0,55,0,25,0"),
+    ("iso back", "0,0,0,55,0,205,0"),
+    ("front", "0,0,0,90,0,0,0"),
+    ("top", "0,0,0,0,0,0,0"),
+]
+
+
+def die(message: str, hint: str = "") -> None:
+    """失败信息面向模型：说清哪一步失败、下一步该改什么。"""
+    print(f"Error: {message}", file=sys.stderr)
+    if hint:
+        print(hint, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_relative(*paths: str) -> None:
+    for path in paths:
+        if not path:
+            continue
+        if path.startswith(("/", "~")) or ".." in Path(path).parts:
+            die(
+                f"'{path}' is not a bare relative file name.",
+                "Everything happens in the current workspace directory. Pass names like 'part.scad'.",
+            )
+
+
+def run(argv: list[str], *, timeout: int = 280) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def run_openscad(args: list[str], *, needs_display: bool) -> subprocess.CompletedProcess:
+    """OpenSCAD 即使只写 PNG 也要 GL 上下文。
+
+    实测：不给 xvfb 时不会段错误，而是**静默写出一个 0 字节的 PNG**——比崩掉更难查。
+    所以一律套 xvfb-run。
+    """
+    prefix = ["xvfb-run", "-a"] if needs_display else []
+    return run([*prefix, SCAD, *args])
+
+
+def scad_errors(output: str) -> str:
+    """把 OpenSCAD 的输出压成模型能用的报错。"""
+    lines = [
+        line for line in output.splitlines()
+        if re.search(r"ERROR|WARNING|Parser error|syntax error|Compil", line, re.I)
+    ]
+    return "\n".join(lines[:12]) or output.strip()[:800]
+
+
+# ─────────────────────────────────────────────────────── 网格读取
+class Mesh:
+    def __init__(self, triangles: list[tuple[tuple[float, float, float], ...]]) -> None:
+        self.triangles = triangles
+
+    @property
+    def triangle_count(self) -> int:
+        return len(self.triangles)
+
+    def bbox(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        xs = [v[0] for t in self.triangles for v in t]
+        ys = [v[1] for t in self.triangles for v in t]
+        zs = [v[2] for t in self.triangles for v in t]
+        return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
+
+    def volume(self) -> float:
+        """带符号体积（散度定理），用来判断法向是否一致。"""
+        total = 0.0
+        for a, b, c in self.triangles:
+            total += (
+                a[0] * (b[1] * c[2] - c[1] * b[2])
+                - a[1] * (b[0] * c[2] - c[0] * b[2])
+                + a[2] * (b[0] * c[1] - c[0] * b[1])
+            ) / 6.0
+        return total
+
+    def _key(self, v: tuple[float, float, float]) -> tuple[int, int, int]:
+        return tuple(int(round(c / VERTEX_QUANT)) for c in v)  # type: ignore[return-value]
+
+    def components(self) -> int:
+        """按共享顶点数连通分量。互不相连的散件在这里被抓出来。"""
+        parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+
+        def find(x):
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                parent[x], x = root, parent[x]
+            return root
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        for tri in self.triangles:
+            keys = [self._key(v) for v in tri]
+            for k in keys:
+                parent.setdefault(k, k)
+            union(keys[0], keys[1])
+            union(keys[1], keys[2])
+        if not parent:
+            return 0
+        return len({find(k) for k in parent})
+
+    def non_manifold_edges(self) -> tuple[int, int]:
+        """返回 (只被 1 个面用的边数, 被 3+ 个面用的边数)。
+
+        2-manifold 的实体里每条边正好被 2 个三角形共享。
+        面对面「碰在一起」而没有重叠的两个件，接缝处就会出现这种坏边。
+        """
+        counts: dict[tuple, int] = {}
+        for tri in self.triangles:
+            keys = [self._key(v) for v in tri]
+            for i in range(3):
+                edge = tuple(sorted((keys[i], keys[(i + 1) % 3])))
+                counts[edge] = counts.get(edge, 0) + 1
+        boundary = sum(1 for n in counts.values() if n == 1)
+        excess = sum(1 for n in counts.values() if n > 2)
+        return boundary, excess
+
+
+def read_stl(path: Path) -> Mesh:
+    data = path.read_bytes()
+    if len(data) < 84:
+        die(f"'{path.name}' is too small to be an STL file.")
+    # 二进制 STL：84 字节头 + 50 字节/面
+    count = struct.unpack_from("<I", data, 80)[0]
+    if 84 + count * 50 == len(data):
+        triangles = []
+        offset = 84
+        for _ in range(count):
+            values = struct.unpack_from("<12fH", data, offset)
+            triangles.append(
+                ((values[3], values[4], values[5]),
+                 (values[6], values[7], values[8]),
+                 (values[9], values[10], values[11]))
+            )
+            offset += 50
+        return Mesh(triangles)
+
+    # ASCII STL
+    text = data.decode("utf-8", errors="replace")
+    verts = [
+        tuple(float(x) for x in m.groups())
+        for m in re.finditer(r"vertex\s+(\S+)\s+(\S+)\s+(\S+)", text)
+    ]
+    triangles = [tuple(verts[i:i + 3]) for i in range(0, len(verts) - 2, 3)]
+    if not triangles:
+        die(f"'{path.name}' has no triangles.")
+    return Mesh(triangles)  # type: ignore[arg-type]
+
+
+def read_3mf(path: Path) -> Mesh:
+    """3MF 就是一个 zip 里的 XML。自己读，不依赖 assimp——
+
+    实测 assimp **读不了 OpenSCAD 导出的 3MF**（Validation failed: A node of the
+    scene-graph is nullptr），但读得了 assimp 自己写的。自己解析就没这个问题。
+    """
+    try:
+        with zipfile.ZipFile(path) as zf:
+            name = next(
+                (n for n in zf.namelist() if n.endswith(".model")), "3D/3dmodel.model"
+            )
+            root = ET.fromstring(zf.read(name))
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, StopIteration) as exc:
+        die(f"could not read '{path.name}' as 3MF: {exc}")
+
+    ns = ""
+    if root.tag.startswith("{"):
+        ns = root.tag[: root.tag.index("}") + 1]
+
+    triangles: list[tuple] = []
+    for mesh in root.iter(f"{ns}mesh"):
+        verts: list[tuple[float, float, float]] = []
+        vertices_el = mesh.find(f"{ns}vertices")
+        if vertices_el is None:
+            continue
+        for v in vertices_el.findall(f"{ns}vertex"):
+            verts.append((float(v.get("x", 0)), float(v.get("y", 0)), float(v.get("z", 0))))
+        tri_el = mesh.find(f"{ns}triangles")
+        if tri_el is None:
+            continue
+        for t in tri_el.findall(f"{ns}triangle"):
+            try:
+                triangles.append(
+                    (verts[int(t.get("v1", 0))], verts[int(t.get("v2", 0))],
+                     verts[int(t.get("v3", 0))])
+                )
+            except (IndexError, ValueError):
+                continue
+    if not triangles:
+        die(f"'{path.name}' contains no triangles.")
+    return Mesh(triangles)
+
+
+def read_mesh(path: Path) -> Mesh:
+    suffix = path.suffix.lower()
+    if suffix == ".stl":
+        return read_stl(path)
+    if suffix == ".3mf":
+        return read_3mf(path)
+    # 其它格式先用 assimp 转成 stl 再读
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "conv.stl"
+        proc = run([ASSIMP, "export", str(path), str(target), "-tri"])
+        if proc.returncode != 0 or not target.exists():
+            die(
+                f"could not read '{path.name}' ({suffix}).",
+                f"assimp said: {strip_assimp_noise(proc.stdout + proc.stderr)[:400]}",
+            )
+        return read_stl(target)
+
+
+def strip_assimp_noise(text: str) -> str:
+    """assimp 会往输出里刷进度条和 `param = ` 之类的噪声，全部滤掉。"""
+    keep = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"[\d.]+\s*%", stripped):
+            continue
+        if stripped.startswith(("param =", "Launching", "Validating", "OK", "-----")):
+            continue
+        keep.append(stripped)
+    return "\n".join(keep)
+
+
+# ───────────────────────────────────────────────── 可打印性检查
+def printability_report(mesh: Mesh, *, allow_multi_part: bool) -> list[str]:
+    """返回问题列表；每条都要说清「怎么改」。空列表 = 通过。"""
+    problems: list[str] = []
+
+    components = mesh.components()
+    if components > 1 and not allow_multi_part:
+        problems.append(
+            f"The model is {components} separate solids that do not touch each other. "
+            f"A print needs one connected body: join the parts with an overlapping "
+            f"connector (a plate, a rib, a stem), or make them overlap by at least 0.5 mm. "
+            f"Two faces merely touching is not enough - they have to intersect. "
+            f"If you really want {components} loose pieces, pass --allow-multi-part."
+        )
+
+    boundary, excess = mesh.non_manifold_edges()
+    if boundary or excess:
+        detail = []
+        if boundary:
+            detail.append(f"{boundary} open edge(s)")
+        if excess:
+            detail.append(f"{excess} edge(s) shared by more than two faces")
+        problems.append(
+            f"The surface is not 2-manifold ({', '.join(detail)}), so a slicer cannot tell "
+            f"inside from outside. This almost always comes from parts that only touch "
+            f"instead of overlapping, or from a difference() that cuts exactly flush with a "
+            f"face. Overlap the seams by a small amount (stdlib.scad's EPS = 0.01 is there "
+            f"for this) and rebuild."
+        )
+
+    (_, _, min_z), (_, _, max_z) = mesh.bbox()
+    if abs(min_z) > Z_TOLERANCE:
+        if min_z > 0:
+            problems.append(
+                f"The model floats {min_z:.2f} mm above the print bed (its lowest point is at "
+                f"z={min_z:.2f}, not z=0). Move it down with translate([0,0,{-min_z:.2f}]), or "
+                f"build it from stdlib.scad modules, which always sit on z=0."
+            )
+        else:
+            problems.append(
+                f"The model sinks {abs(min_z):.2f} mm below the print bed (its lowest point is "
+                f"at z={min_z:.2f}). Move it up with translate([0,0,{abs(min_z):.2f}]) so the "
+                f"bottom face is exactly on z=0."
+            )
+
+    if mesh.volume() <= 0:
+        problems.append(
+            "The mesh has zero or negative volume, which means it is inside-out or empty. "
+            "Check that the top-level object is a union of solids, not a difference that "
+            "removed everything."
+        )
+    return problems
+
+
+def describe(mesh: Mesh) -> str:
+    (min_x, min_y, min_z), (max_x, max_y, max_z) = mesh.bbox()
+    size = (max_x - min_x, max_y - min_y, max_z - min_z)
+    return (
+        f"triangles: {mesh.triangle_count}\n"
+        f"size (mm):  X {size[0]:.2f}  Y {size[1]:.2f}  Z {size[2]:.2f}\n"
+        f"bounding box: [{min_x:.2f}, {min_y:.2f}, {min_z:.2f}] .. "
+        f"[{max_x:.2f}, {max_y:.2f}, {max_z:.2f}]\n"
+        f"volume (mm^3): {abs(mesh.volume()):.1f}\n"
+        f"connected solids: {mesh.components()}"
+    )
+
+
+# ─────────────────────────────────────────────────────── 子命令
+def cmd_render(args: argparse.Namespace) -> int:
+    src, out = Path(args.source), Path(args.output)
+    check_relative(args.source, args.output)
+    if not src.is_file():
+        die(f"'{src}' does not exist in the workspace.",
+            "Write the OpenSCAD source with the _write function first.")
+    if out.suffix.lower() not in SCAD_DIRECT | set(ASSIMP_EXPORT):
+        die(f"cannot write '{out.suffix}'.",
+            f"Supported: {', '.join(sorted(SCAD_DIRECT | set(ASSIMP_EXPORT)))}")
+
+    defines: list[str] = []
+    for item in args.define or []:
+        if "=" not in item:
+            die(f"-D expects name=value, got '{item}'.")
+        defines += ["-D", item]
+
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        # 一律先出二进制 STL：既用于几何检查，也用于后续格式转换
+        stl = Path(tmp) / "build.stl"
+        proc = run_openscad(
+            ["--export-format", "binstl", "-o", str(stl), *defines, str(src)],
+            needs_display=False,
+        )
+        if proc.returncode != 0 or not stl.exists() or stl.stat().st_size == 0:
+            die(
+                f"OpenSCAD could not compile '{src.name}'.",
+                scad_errors(proc.stderr + proc.stdout),
+            )
+
+        mesh = read_stl(stl)
+        problems = printability_report(mesh, allow_multi_part=args.allow_multi_part)
+        if problems:
+            print(f"Refused to write '{out.name}': the geometry is not printable.",
+                  file=sys.stderr)
+            for i, problem in enumerate(problems, 1):
+                print(f"  {i}. {problem}", file=sys.stderr)
+            print(f"\nCurrent geometry:\n{describe(mesh)}", file=sys.stderr)
+            print("\nFix the .scad source and run render again.", file=sys.stderr)
+            return 1
+
+        suffix = out.suffix.lower()
+        if suffix == ".stl":
+            shutil.move(str(stl), str(out))
+        elif suffix in ASSIMP_EXPORT:
+            # -tri 永远要加：不传的话 assimp export 会静默丢掉四边形的顶点
+            proc = run([ASSIMP, "export", str(stl), str(out), "-tri"])
+            if proc.returncode != 0 or not out.exists():
+                die(f"assimp could not write '{out.name}'.",
+                    strip_assimp_noise(proc.stdout + proc.stderr)[:600])
+        else:
+            # OpenSCAD 自己支持的其它格式（off / amf / …）直接再导一次
+            proc = run_openscad(["-o", str(out), *defines, str(src)], needs_display=False)
+            if proc.returncode != 0 or not out.exists():
+                die(f"OpenSCAD could not write '{out.name}'.",
+                    scad_errors(proc.stderr + proc.stdout))
+
+    print(f"Wrote {out.name} ({out.stat().st_size} bytes). Printability checks passed.")
+    print(describe(mesh))
+    print(f"\nRender a preview with: model3d preview {src.name} preview.png")
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    src, out = Path(args.source), Path(args.output)
+    check_relative(args.source, args.output)
+    if not src.is_file():
+        die(f"'{src}' does not exist in the workspace.")
+    if out.suffix.lower() != ".png":
+        die("preview writes a PNG; give an output name ending in .png.")
+
+    try:
+        width, height = (int(x) for x in args.size.lower().split("x"))
+    except ValueError:
+        die(f"--size expects WIDTHxHEIGHT, got '{args.size}'.")
+
+    views = VIEWS[: max(1, min(args.views, len(VIEWS)))]
+    tile_w, tile_h = max(200, width // 2), max(150, height // 2)
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        tiles = []
+        for name, camera in views:
+            tile = Path(tmp) / f"{name.replace(' ', '_')}.png"
+            proc = run_openscad(
+                [
+                    "-o", str(tile),
+                    f"--imgsize={tile_w},{tile_h}",
+                    f"--camera={camera}",
+                    "--viewall", "--autocenter",
+                    "--colorscheme=Tomorrow",
+                    "--projection=o",
+                    str(src),
+                ],
+                needs_display=True,   # 只写 PNG 也要 GL 上下文，否则是 0 字节文件
+            )
+            if proc.returncode != 0 or not tile.exists() or tile.stat().st_size == 0:
+                die(f"OpenSCAD could not render the '{name}' view.",
+                    scad_errors(proc.stderr + proc.stdout))
+            tiles.append((name, tile))
+
+        cols = 2 if len(tiles) > 1 else 1
+        rows = math.ceil(len(tiles) / cols)
+        label_h = 26
+        sheet = Image.new("RGB", (tile_w * cols, (tile_h + label_h) * rows), "white")
+        try:
+            font = ImageFont.truetype(
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", 16
+            )
+        except OSError:
+            font = ImageFont.load_default()
+
+        draw = ImageDraw.Draw(sheet)
+        for index, (name, tile) in enumerate(tiles):
+            col, row = index % cols, index // cols
+            x, y = col * tile_w, row * (tile_h + label_h)
+            with Image.open(tile) as img:
+                sheet.paste(img.convert("RGB"), (x, y + label_h))
+            draw.rectangle([x, y, x + tile_w, y + label_h], fill="#1f2430")
+            draw.text((x + 8, y + 5), name, fill="white", font=font)
+            draw.rectangle([x, y, x + tile_w - 1, y + label_h + tile_h - 1], outline="#c9ced8")
+        sheet.save(out)
+
+    print(f"Wrote {out.name}: {len(tiles)} labelled views ({sheet.width}x{sheet.height}).")
+    print(f"Now call the _show function on {out.name} and say what it actually looks like.")
+    return 0
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    check_relative(args.model)
+    path = Path(args.model)
+    if not path.is_file():
+        die(f"'{path}' does not exist in the workspace.")
+    mesh = read_mesh(path)
+    print(f"{path.name}  ({path.stat().st_size} bytes)")
+    print(describe(mesh))
+    boundary, excess = mesh.non_manifold_edges()
+    print(f"open edges: {boundary}   edges shared by 3+ faces: {excess}")
+    print("watertight: " + ("yes" if boundary == 0 and excess == 0 else "no"))
+    return 0
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    check_relative(args.source, args.output)
+    src, out = Path(args.source), Path(args.output)
+    if not src.is_file():
+        die(f"'{src}' does not exist in the workspace.")
+    target = ASSIMP_EXPORT.get(out.suffix.lower())
+    if target is None:
+        die(f"cannot convert to '{out.suffix}'.",
+            f"Supported targets: {', '.join(sorted(ASSIMP_EXPORT))}")
+    # -tri 永远加上
+    proc = run([ASSIMP, "export", str(src), str(out), "-tri"])
+    if proc.returncode != 0 or not out.exists():
+        die(f"assimp could not convert '{src.name}' to '{out.name}'.",
+            strip_assimp_noise(proc.stdout + proc.stderr)[:600])
+    print(f"Wrote {out.name} ({out.stat().st_size} bytes) from {src.name}.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="model3d", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("render", help="compile a .scad file and check that it is printable")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.add_argument("-D", "--define", action="append", metavar="NAME=VALUE")
+    p.add_argument("--allow-multi-part", action="store_true",
+                   help="allow separate unconnected solids (default: refuse)")
+    p.set_defaults(func=cmd_render)
+
+    p = sub.add_parser("preview", help="render a labelled multi-view PNG")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.add_argument("--views", type=int, default=4)
+    p.add_argument("--size", default="1200x900")
+    p.set_defaults(func=cmd_preview)
+
+    p = sub.add_parser("info", help="triangles, bounding box, size, watertightness")
+    p.add_argument("model")
+    p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("convert", help="convert between mesh formats (always triangulated)")
+    p.add_argument("source")
+    p.add_argument("output")
+    p.set_defaults(func=cmd_convert)
+
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except subprocess.TimeoutExpired:
+        die("the command took too long. Simplify the model or lower $fn.")
+    except KeyboardInterrupt:  # pragma: no cover
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,56 @@
+{
+  "slug": "slides",
+  "name": "Slides (PowerPoint)",
+  "binary": "/app/cli_tools/slides",
+  "base_args": [
+    "--json"
+  ],
+  "allowed_subcommands": [
+    "outline",
+    "build",
+    "take",
+    "preview",
+    "image"
+  ],
+  "usage": "Make presentation decks. You decide WHAT goes on each slide; the layout, the type\nscale and the colours are fixed in the tool - do not try to control them.\n\n  outline                                  print a commented example outline (start here)\n  build outline.yaml deck.pptx             build the deck\n  take drawio arch.png mermaid flow.png    copy images in from another tool's workspace\n  preview deck.pptx page2.png --slide 2    render one slide to PNG\n  image deck.pptx --place slide=2,image=x.png    drop an image onto an existing slide\n\nThe input is one YAML outline. Per slide you pick which SLOTS to use:\n\n  type: cover | section | content     (default content)\n  label:      small kicker above the headline, e.g. \"04 RETHINKING GUI\"\n  headline:   the one sentence of this slide\n  subhead:    one line of context\n  body:       list of SHORT lines (not paragraphs)\n  cards:      list of {title, text}, 2-3 across\n  highlight:  one full-width emphasis band\n  image:      a bare file name already in this workspace\n  image_caption: caption under the image\n  notes:      speaker notes (not shown on the slide)\n  title / subtitle: only on a cover slide\n\nDeck level keys: theme (dark|light), font, title, subtitle, footer, slides.\n\nRules learned the hard way:\n- Unknown keys are an ERROR, not ignored. `bullets` is not a key - it is `body`.\n- A cover or section slide is chosen by `type:`, never guessed from the content.\n- Keep body lines short. If you have a paragraph, split it or put it in `subhead`.\n- An image must be in this workspace first. Use `take <tool> <file>` to bring one over from\n  the drawio / mermaid / model3d / qgis workspace of the SAME conversation. That is the only\n  channel between tools.\n- Always `preview` a slide and call the _show function on it before delivering: say what the\n  slide actually looks like, and rebuild if it is wrong.\n\nDeliver the .pptx. Deliver a PNG too if the user just wants to look at it.",
+  "timeout_seconds": 300,
+  "max_consecutive_calls": 30,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".yaml",
+    ".yml",
+    ".json",
+    ".txt",
+    ".md"
+  ],
+  "deliverable_extensions": [
+    ".pptx",
+    ".png",
+    ".pdf",
+    ".yaml"
+  ],
+  "blocked_deliverable_extensions": [
+    ".json"
+  ],
+  "visual_extensions": [
+    ".png",
+    ".jpg",
+    ".jpeg"
+  ],
+  "importable_mimetypes": [
+    "image/*",
+    "text/yaml",
+    "application/x-yaml",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  ],
+  "env": {
+    "AGENTOS_WORKSPACE_ROOT": "/workspaces"
+  },
+  "mimetypes": {
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".yaml": "text/yaml"
+  },
+  "version_args": [
+    "--help"
+  ]
+}

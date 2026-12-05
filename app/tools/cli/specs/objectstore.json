@@ -1,0 +1,38 @@
+{
+  "slug": "objectstore",
+  "name": "Object storage (rclone)",
+  "binary": "rclone",
+  "base_args": [
+    "--config",
+    "$WORKSPACE/rclone.conf"
+  ],
+  "allowed_subcommands": [
+    "ls",
+    "lsjson",
+    "copy",
+    "copyto",
+    "cat",
+    "size",
+    "about"
+  ],
+  "usage": "Read and write objects in the configured remote storage bucket.\nCredentials come from the backend environment; they are never written into this spec and never shown to you. If the tool reports that it is not authenticated, say so - do not try to guess credentials.",
+  "timeout_seconds": 120,
+  "max_consecutive_calls": 10,
+  "deliverable_extensions": [],
+  "env_passthrough": [
+    "RCLONE_CONFIG_REMOTE_TYPE",
+    "RCLONE_CONFIG_REMOTE_PROVIDER",
+    "RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID",
+    "RCLONE_CONFIG_REMOTE_SECRET_ACCESS_KEY",
+    "RCLONE_CONFIG_REMOTE_ENDPOINT"
+  ],
+  "env": {
+    "HOME": "$WORKSPACE"
+  },
+  "importable_mimetypes": [
+    "*"
+  ],
+  "version_args": [
+    "--version"
+  ]
+}

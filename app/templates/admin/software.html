@@ -1,0 +1,43 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "软件管理" %}
+{% block admin_body %}
+<h1>软件管理</h1>
+<p class="muted">这台机器上到底装了什么、什么版本。版本是运行时探测的（缓存 300 秒），不建表。</p>
+
+<div class="toolbar">
+  <button class="primary" hx-post="/api/admin/tools/reload" hx-target="#reload-status">重新探测</button>
+  <span id="reload-status"></span>
+</div>
+
+{% if not rows %}
+<div class="empty">还没有上架任何 CLI 工具。</div>
+{% else %}
+<table class="grid">
+  <thead>
+    <tr><th>slug</th><th>名称</th><th>binary</th><th>解析到的路径</th>
+        <th>版本</th><th>探测输出</th><th>启用</th></tr>
+  </thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td><code>{{ r.tool.slug }}</code></td>
+      <td>{{ r.tool.name }}</td>
+      <td class="mono small">{{ r.binary }}</td>
+      <td class="mono small muted">{{ r.probe.resolved_path or "—" }}</td>
+      <td>
+        <span class="status-dot dot-{{ r.probe.status }}"></span>
+        {% if r.probe.status == "ok" %}<strong>{{ r.probe.version }}</strong>
+        {% else %}<span class="muted">{{ r.probe.label }}</span>{% endif %}
+      </td>
+      <td class="small muted mono">{{ (r.probe.output or "—")[:80] }}</td>
+      <td class="toggle-wrap">{% with tool = r.tool %}{% include "admin/_toggle.html" %}{% endwith %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted small">
+  「取得不可」不是 bug：自写的包装脚本和一部分程序对 <code>--version</code> 返回的是 usage 文本，
+  这里刻意不把 help 当版本号糊弄人。可以在 spec 里用 <code>version_args</code> 覆盖探测参数。
+</p>
+{% endif %}
+{% endblock %}

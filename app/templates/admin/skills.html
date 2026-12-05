@@ -1,0 +1,72 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "技能管理" %}
+{% block admin_body %}
+<h1>技能管理</h1>
+<p class="muted">
+  同一个 macOS 操作做第二遍时直接回放，不用再拍辅助功能树。
+  技能按宿主共享（它描述的是「桥所在的这台 Mac」），不按用户。
+</p>
+
+{% if not bridge_configured %}
+<div class="status warn-box">
+  computer use 桥没配置（<code>COMPUTER_USE_BRIDGE_URL</code> / <code>_TOKEN</code> 为空），
+  所以 computer use 工具没有注册，也不会产生技能。
+</div>
+{% endif %}
+
+<h2>已学会的技能</h2>
+{% if not skills %}
+<div class="empty">还没有学会任何技能。让 agent 在 Mac 上完成一次操作，并在结尾确认成功，就会记下来。</div>
+{% else %}
+<table class="grid">
+  <thead><tr><th>App</th><th>调用名 · 标题</th><th>步骤</th><th>参数</th>
+             <th>实绩（回放/失败/坐标修正）</th><th>来源</th><th>启用</th><th></th></tr></thead>
+  <tbody>
+  {% for s in skills %}
+    <tr>
+      <td class="small">{{ s.app_name or s.app_identifier }}<br>
+          <span class="muted mono">{{ s.app_identifier }}</span></td>
+      <td><code>{{ s.slug }}</code><br><span class="muted small">{{ s.title }}</span></td>
+      <td>{{ s.steps|length }}</td>
+      <td class="small mono">{{ s.params|join(", ") or "—" }}</td>
+      <td class="small">{{ s.times_used }} / {{ s.failure_count }} / {{ s.drift_count }}
+        {% if s.last_error %}<br><span class="error small">{{ s.last_error[:60] }}</span>{% endif %}</td>
+      <td class="small">{{ s.source }} <span class="muted">r{{ s.revision }}</span></td>
+      <td class="small">{{ "是" if s.is_active else "否" }}</td>
+      <td class="small">
+        <details><summary class="muted">查看内容</summary>
+          <pre>{{ s.steps|tojson(indent=2) }}</pre></details>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>未确认记录</h2>
+<p class="muted small">
+  没被确认成功的操作**不产生技能**——自动积累的机制如果把错的也记下来，就是净负价值。
+  这些记录对模型完全不可见，只在这里能看到。
+</p>
+{% if not runs %}
+<div class="empty">没有未确认的记录。</div>
+{% else %}
+<table class="grid">
+  <thead><tr><th>App</th><th>依赖文（用户原话）</th><th>动作数</th><th>状态</th><th>置信度</th><th></th></tr></thead>
+  <tbody>
+  {% for r in runs %}
+    <tr>
+      <td class="small">{{ r.app_name or r.app_identifier }}</td>
+      <td class="small">{{ r.goal[:120] }}</td>
+      <td>{{ r.actions|length }}</td>
+      <td class="small">{{ r.status }}</td>
+      <td class="small">{{ r.confidence or "—" }}</td>
+      <td><button class="primary small-btn"
+            hx-post="/api/admin/skills/runs/{{ r.uuid }}/promote"
+            hx-swap="outerHTML">变成技能</button></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

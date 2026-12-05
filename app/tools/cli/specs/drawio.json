@@ -1,0 +1,52 @@
+{
+  "slug": "drawio",
+  "name": "Diagrams (draw.io)",
+  "binary": "/app/cli_tools/drawio-cli",
+  "base_args": [
+    "--json"
+  ],
+  "allowed_subcommands": [
+    "project",
+    "shape",
+    "connect",
+    "page",
+    "export",
+    "session"
+  ],
+  "usage": "Draw diagrams with draw.io (diagrams.net) and export them to PNG / SVG / PDF.\n\nTHERE ARE TWO WAYS. Pick the right one:\n\n(1) More than a handful of boxes -> write the whole mxGraph XML in one go with the _write\n    function, then just export it. One call instead of twenty. Working template:\n\n<mxfile host=\"app.diagrams.net\" type=\"device\">\n  <diagram id=\"p1\" name=\"Architecture\">\n    <mxGraphModel dx=\"1100\" dy=\"800\" grid=\"1\" gridSize=\"10\" page=\"1\" pageWidth=\"1169\" pageHeight=\"826\">\n      <root>\n        <mxCell id=\"0\"/>\n        <mxCell id=\"1\" parent=\"0\"/>\n        <mxCell id=\"web\" value=\"Web 层\" style=\"rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"80\" y=\"80\" width=\"160\" height=\"60\" as=\"geometry\"/>\n        </mxCell>\n        <mxCell id=\"db\" value=\"PostgreSQL\" style=\"shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;fillColor=#d5e8d4;strokeColor=#82b366;\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"80\" y=\"240\" width=\"160\" height=\"80\" as=\"geometry\"/>\n        </mxCell>\n        <mxCell id=\"e1\" value=\"SQL\" style=\"edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;\" edge=\"1\" parent=\"1\" source=\"web\" target=\"db\">\n          <mxGeometry relative=\"1\" as=\"geometry\"/>\n        </mxCell>\n      </root>\n    </mxGraphModel>\n  </diagram>\n</mxfile>\n\n    The two <mxCell id=\"0\"/> and <mxCell id=\"1\" parent=\"0\"/> rows are required boilerplate;\n    every shape and edge has parent=\"1\". Shapes need vertex=\"1\" and an <mxGeometry> with\n    x/y/width/height. Edges need edge=\"1\" plus source and target.\n\n(2) Small edits to an existing file -> the imperative commands:\n\n    project new arch.drawio [--page Name]      create an empty file\n    project info arch.drawio                   list pages, shape ids and connections\n    page add arch.drawio --name Page-2\n    shape add arch.drawio <TYPE> --id web --label \"Web 层\" --at 80,80 --size 160,60 \\\n        --style \"fillColor=#dae8fc;strokeColor=#6c8ebf;\"\n    connect arch.drawio --from web --to db --label SQL\n    export arch.drawio arch.png [--format png|svg|pdf|vsdx|xml] [--scale 2] [--page 1]\n    session                                    list the diagram files here\n\n    The file name is a POSITIONAL argument, right after the command. The shape TYPE is also\n    positional (`shape add rounded`), not --type.\n\nShape types: rectangle, rounded, ellipse, circle, rhombus, hexagon, triangle, cylinder,\ndatabase, cloud, note, card, process, parallelogram, step, document, internalStorage,\nactor, text. Use these names only.\n\nStyling is a raw mxGraph style string appended to the shape's base style, e.g.\n\"fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;fontStyle=1;dashed=1;\". The usual palette:\nblue #dae8fc/#6c8ebf, green #d5e8d4/#82b366, yellow #fff2cc/#d6b656, red #f8cecc/#b85450,\npurple #e1d5e7/#9673a6, grey #f5f5f5/#666666.\n\nBefore delivering: export a PNG and call the _show function on it, and say what it shows.\nWhen the user might want to keep editing the diagram, deliver BOTH the .png and the .drawio\nfile - that is the main thing draw.io gives you over Mermaid.",
+  "timeout_seconds": 180,
+  "max_consecutive_calls": 40,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".drawio",
+    ".xml"
+  ],
+  "deliverable_extensions": [
+    ".drawio",
+    ".png",
+    ".pdf",
+    ".svg",
+    ".vsdx",
+    ".xml"
+  ],
+  "blocked_deliverable_extensions": [],
+  "visual_extensions": [
+    ".png"
+  ],
+  "importable_mimetypes": [
+    "application/xml",
+    "text/xml",
+    "application/octet-stream"
+  ],
+  "env": {
+    "PATH": "/app/cli_tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  },
+  "mimetypes": {
+    ".drawio": "application/xml",
+    ".svg": "image/svg+xml",
+    ".vsdx": "application/vnd.ms-visio.drawing"
+  },
+  "version_args": [
+    "--help"
+  ]
+}

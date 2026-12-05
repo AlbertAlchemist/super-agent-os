@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""drawio-cli —— 用 mxGraph XML 画 draw.io 图，并调真正的 draw.io 导出。
+
+    drawio-cli --json project new arch.drawio [--page Main]
+    drawio-cli --json project info arch.drawio
+    drawio-cli --json page add arch.drawio --name Page-2
+    drawio-cli --json shape add arch.drawio rounded --id web --label "Web 服务" \
+                    --at 120,80 --size 160,50 --style "fillColor=#dae8fc;"
+    drawio-cli --json connect arch.drawio --from web --to db --label SQL
+    drawio-cli --json export arch.drawio arch.png [--format png] [--scale 2] [--page 1]
+    drawio-cli --json session
+
+命令式接口只适合小改动。方框超过几个就直接 _write 一整份 mxGraph XML——
+那样一次调用就把图画完了，比一个个 shape add 少太多次工具调用。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# 形状类型是**位置参数**（shape add rounded），不是 --type rounded。
+SHAPE_STYLES = {
+    "rectangle": "rounded=0;whiteSpace=wrap;html=1;",
+    "rounded": "rounded=1;whiteSpace=wrap;html=1;",
+    "ellipse": "ellipse;whiteSpace=wrap;html=1;",
+    "circle": "ellipse;whiteSpace=wrap;html=1;aspect=fixed;",
+    "rhombus": "rhombus;whiteSpace=wrap;html=1;",
+    "hexagon": "shape=hexagon;whiteSpace=wrap;html=1;",
+    "triangle": "triangle;whiteSpace=wrap;html=1;",
+    "cylinder": "shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;",
+    "cloud": "ellipse;shape=cloud;whiteSpace=wrap;html=1;",
+    "note": "shape=note;whiteSpace=wrap;html=1;size=16;",
+    "card": "shape=card;whiteSpace=wrap;html=1;size=20;",
+    "process": "shape=process;whiteSpace=wrap;html=1;size=0.1;",
+    "parallelogram": "shape=parallelogram;whiteSpace=wrap;html=1;perimeter=parallelogramPerimeter;",
+    "step": "shape=step;whiteSpace=wrap;html=1;perimeter=stepPerimeter;size=0.2;",
+    "document": "shape=document;whiteSpace=wrap;html=1;boundedLbl=1;",
+    "internalStorage": "shape=internalStorage;whiteSpace=wrap;html=1;",
+    "actor": "shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;outlineConnect=0;",
+    "database": "shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;",
+    "text": "text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;",
+}
+EXPORT_FORMATS = ["png", "svg", "pdf", "vsdx", "xml", "jpg"]
+
+EMPTY_MODEL = (
+    '<mxGraphModel dx="1100" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" '
+    'connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1169" '
+    'pageHeight="826" math="0" shadow="0">'
+    "<root><mxCell id=\"0\"/><mxCell id=\"1\" parent=\"0\"/></root></mxGraphModel>"
+)
+
+JSON_OUTPUT = False
+
+
+def emit(payload: dict) -> None:
+    if JSON_OUTPUT:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+
+
+def die(message: str, hint: str = "") -> None:
+    payload = {"ok": False, "error": message}
+    if hint:
+        payload["fix"] = hint
+    print(json.dumps(payload, ensure_ascii=False, indent=2) if JSON_OUTPUT
+          else f"Error: {message}\n{hint}", file=sys.stderr)
+    sys.exit(1)
+
+
+def check_relative(*paths: str) -> None:
+    for path in paths:
+        if path and (path.startswith(("/", "~")) or ".." in Path(path).parts):
+            die(f"'{path}' is not a bare relative file name.",
+                "Everything happens in the current workspace directory.")
+
+
+def load(path: Path) -> ET.ElementTree:
+    if not path.is_file():
+        die(f"'{path.name}' does not exist in the workspace.",
+            "Create it with `project new`, or write a full mxGraph XML with the _write function.")
+    try:
+        return ET.parse(path)
+    except ET.ParseError as exc:
+        die(f"'{path.name}' is not valid XML: {exc}",
+            "A draw.io file looks like <mxfile><diagram><mxGraphModel><root>…</root></…>.")
+
+
+def save(tree: ET.ElementTree, path: Path) -> None:
+    tree.write(path, encoding="utf-8", xml_declaration=False)
+
+
+def diagrams(tree: ET.ElementTree) -> list[ET.Element]:
+    root = tree.getroot()
+    if root.tag != "mxfile":
+        die(f"the root element is <{root.tag}>, expected <mxfile>.")
+    found = root.findall("diagram")
+    if not found:
+        die("this file has no <diagram> page.", "Add one with `page add`.")
+    return found
+
+
+def pick_page(tree: ET.ElementTree, index: int) -> ET.Element:
+    pages = diagrams(tree)
+    if index < 1 or index > len(pages):
+        die(f"page {index} does not exist (the file has {len(pages)} page(s)).")
+    return pages[index - 1]
+
+
+def root_of(diagram: ET.Element) -> ET.Element:
+    model = diagram.find("mxGraphModel")
+    if model is None:
+        die("this page has no <mxGraphModel>.")
+    node = model.find("root")
+    if node is None:
+        die("this page's <mxGraphModel> has no <root>.")
+    return node
+
+
+def cell_ids(root: ET.Element) -> set[str]:
+    return {c.get("id", "") for c in root.findall("mxCell")}
+
+
+def unique_id(root: ET.Element, wanted: str | None, prefix: str) -> str:
+    taken = cell_ids(root)
+    if wanted:
+        if wanted in taken:
+            die(f"id '{wanted}' is already used on this page.",
+                "Pick another --id, or leave it out and one will be generated.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", wanted):
+            die(f"id '{wanted}' must be letters, digits, '_' or '-'.")
+        return wanted
+    index = 1
+    while f"{prefix}{index}" in taken:
+        index += 1
+    return f"{prefix}{index}"
+
+
+# ─────────────────────────────────────────────────────── 子命令
+def cmd_project(args: argparse.Namespace) -> int:
+    check_relative(args.file)
+    path = Path(args.file)
+    if args.action == "new":
+        if path.exists() and not args.force:
+            die(f"'{path.name}' already exists.", "Pass --force to overwrite it.")
+        mxfile = ET.Element("mxfile", {"host": "app.diagrams.net", "type": "device"})
+        diagram = ET.SubElement(mxfile, "diagram", {"id": "page1", "name": args.page or "Page-1"})
+        diagram.append(ET.fromstring(EMPTY_MODEL))
+        save(ET.ElementTree(mxfile), path)
+        emit({"ok": True, "created": path.name, "pages": [args.page or "Page-1"],
+              "next": "add shapes with `shape add`, or write a full mxGraph XML with _write"})
+        return 0
+
+    tree = load(path)
+    pages = []
+    for index, diagram in enumerate(diagrams(tree), 1):
+        root = root_of(diagram)
+        vertices, edges = [], []
+        for cell in root.findall("mxCell"):
+            if cell.get("vertex") == "1":
+                vertices.append({"id": cell.get("id"), "label": cell.get("value") or ""})
+            elif cell.get("edge") == "1":
+                edges.append({"id": cell.get("id"), "from": cell.get("source"),
+                              "to": cell.get("target"), "label": cell.get("value") or ""})
+        pages.append({"page": index, "name": diagram.get("name"),
+                      "shapes": vertices, "connections": edges})
+    emit({"ok": True, "file": path.name, "pages": pages})
+    return 0
+
+
+def cmd_page(args: argparse.Namespace) -> int:
+    check_relative(args.file)
+    path = Path(args.file)
+    tree = load(path)
+    root = tree.getroot()
+    existing = [d.get("name") for d in root.findall("diagram")]
+    if args.name in existing:
+        die(f"a page named '{args.name}' already exists.")
+    diagram = ET.SubElement(root, "diagram",
+                            {"id": f"page{len(existing) + 1}", "name": args.name})
+    diagram.append(ET.fromstring(EMPTY_MODEL))
+    save(tree, path)
+    emit({"ok": True, "file": path.name, "added_page": args.name,
+          "page_number": len(existing) + 1})
+    return 0
+
+
+def cmd_shape(args: argparse.Namespace) -> int:
+    check_relative(args.file)
+    path = Path(args.file)
+    if args.shape_type not in SHAPE_STYLES:
+        die(f"'{args.shape_type}' is not a known shape type.",
+            f"Available: {', '.join(sorted(SHAPE_STYLES))}. "
+            f"The type is a positional argument: `shape add rounded`.")
+    try:
+        x, y = (float(v) for v in args.at.split(","))
+        w, h = (float(v) for v in args.size.split(","))
+    except ValueError:
+        die("--at expects X,Y and --size expects WIDTH,HEIGHT (numbers, comma separated).")
+
+    tree = load(path)
+    diagram = pick_page(tree, args.page)
+    root = root_of(diagram)
+    cell_id = unique_id(root, args.id, "s")
+    style = SHAPE_STYLES[args.shape_type] + (args.style or "")
+    cell = ET.SubElement(root, "mxCell", {
+        "id": cell_id, "value": args.label or "", "style": style,
+        "vertex": "1", "parent": "1",
+    })
+    ET.SubElement(cell, "mxGeometry", {
+        "x": str(x), "y": str(y), "width": str(w), "height": str(h), "as": "geometry",
+    })
+    save(tree, path)
+    emit({"ok": True, "file": path.name, "page": args.page, "added_shape": cell_id,
+          "type": args.shape_type, "label": args.label or "", "style": style})
+    return 0
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    check_relative(args.file)
+    path = Path(args.file)
+    tree = load(path)
+    diagram = pick_page(tree, args.page)
+    root = root_of(diagram)
+    ids = cell_ids(root)
+    for endpoint in (args.source, args.target):
+        if endpoint not in ids:
+            die(f"there is no shape with id '{endpoint}' on page {args.page}.",
+                f"Existing ids: {', '.join(sorted(i for i in ids if i not in ('0', '1'))) or '(none)'}")
+    edge_id = unique_id(root, args.id, "e")
+    style = "edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;" + (args.style or "")
+    cell = ET.SubElement(root, "mxCell", {
+        "id": edge_id, "value": args.label or "", "style": style,
+        "edge": "1", "parent": "1", "source": args.source, "target": args.target,
+    })
+    ET.SubElement(cell, "mxGeometry", {"relative": "1", "as": "geometry"})
+    save(tree, path)
+    emit({"ok": True, "file": path.name, "added_connection": edge_id,
+          "from": args.source, "to": args.target, "label": args.label or ""})
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    check_relative(args.file, args.output)
+    path, out = Path(args.file), Path(args.output)
+    if not path.is_file():
+        die(f"'{path.name}' does not exist in the workspace.")
+    fmt = (args.format or out.suffix.lstrip(".")).lower()
+    if fmt not in EXPORT_FORMATS:
+        die(f"cannot export to '{fmt}'.", f"Supported: {', '.join(EXPORT_FORMATS)}")
+
+    binary = shutil.which("drawio")
+    if binary is None:
+        die("the 'drawio' command is not installed in this environment.",
+            "Ask an administrator to install draw.io.")
+
+    argv = [binary, "-x", "-f", fmt, "-o", str(out)]
+    if args.scale and fmt in ("png", "jpg"):
+        argv += ["-s", str(args.scale)]
+    if args.page and args.page > 1:
+        argv += ["-p", str(args.page - 1)]   # draw.io 的页码是 0 起
+    if args.transparent and fmt == "png":
+        argv += ["-t"]
+    argv.append(str(path))
+
+    # 注意：这里**只**能传 --no-sandbox（在 bin/drawio 包装脚本里）。
+    # 任何别的 Chromium 开关都会被 draw.io 的 CLI 当成输入文件名，
+    # 报一句完全误导人的 "input file/directory not found"。
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=170,
+                          stdin=subprocess.DEVNULL)
+    if not out.exists() or out.stat().st_size == 0:
+        noise = re.compile(r"Failed to connect to the bus|GPU process|libva|Fontconfig|dbus")
+        detail = "\n".join(
+            line for line in (proc.stderr + proc.stdout).splitlines()
+            if line.strip() and not noise.search(line)
+        )
+        die(f"draw.io did not produce '{out.name}'.", detail[:600] or "no output from draw.io")
+
+    emit({"ok": True, "exported": out.name, "format": fmt,
+          "bytes": out.stat().st_size, "from": path.name,
+          "next": "call the _show function on it before delivering"})
+    return 0
+
+
+def cmd_session(args: argparse.Namespace) -> int:
+    files = []
+    for path in sorted(Path(".").glob("*")):
+        if path.is_file() and path.suffix.lower() in (".drawio", ".xml", ".png", ".svg", ".pdf", ".vsdx"):
+            files.append({"file": path.name, "bytes": path.stat().st_size})
+    emit({"ok": True, "files": files})
+    return 0
+
+
+def main() -> int:
+    global JSON_OUTPUT
+    parser = argparse.ArgumentParser(prog="drawio-cli", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--json", action="store_true", help="machine readable output")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("project", help="create a new .drawio file, or list what is in one")
+    p.add_argument("action", choices=["new", "info"])
+    p.add_argument("file")
+    p.add_argument("--page", default=None, help="name of the first page (with `new`)")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_project)
+
+    p = sub.add_parser("page", help="add a page")
+    p.add_argument("action", choices=["add"])
+    p.add_argument("file")
+    p.add_argument("--name", required=True)
+    p.set_defaults(func=cmd_page)
+
+    p = sub.add_parser("shape", help="add a shape")
+    p.add_argument("action", choices=["add"])
+    p.add_argument("file")
+    p.add_argument("shape_type", metavar="TYPE", help=f"one of: {', '.join(sorted(SHAPE_STYLES))}")
+    p.add_argument("--id")
+    p.add_argument("--label", default="")
+    p.add_argument("--at", default="80,80", metavar="X,Y")
+    p.add_argument("--size", default="160,60", metavar="W,H")
+    p.add_argument("--style", default="", help="extra mxGraph style, e.g. 'fillColor=#dae8fc;'")
+    p.add_argument("--page", type=int, default=1)
+    p.set_defaults(func=cmd_shape)
+
+    p = sub.add_parser("connect", help="connect two shapes")
+    p.add_argument("file")
+    p.add_argument("--from", dest="source", required=True)
+    p.add_argument("--to", dest="target", required=True)
+    p.add_argument("--label", default="")
+    p.add_argument("--style", default="")
+    p.add_argument("--id")
+    p.add_argument("--page", type=int, default=1)
+    p.set_defaults(func=cmd_connect)
+
+    p = sub.add_parser("export", help="render to png / svg / pdf / vsdx / xml")
+    p.add_argument("file")
+    p.add_argument("output")
+    p.add_argument("--format", default=None, choices=EXPORT_FORMATS)
+    p.add_argument("--scale", type=float, default=2.0)
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--transparent", action="store_true")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("session", help="list the diagram files in this workspace")
+    p.set_defaults(func=cmd_session)
+
+    args = parser.parse_args()
+    JSON_OUTPUT = args.json
+    try:
+        return args.func(args)
+    except subprocess.TimeoutExpired:
+        die("draw.io did not finish in time. Try a smaller diagram or export SVG instead of PDF.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

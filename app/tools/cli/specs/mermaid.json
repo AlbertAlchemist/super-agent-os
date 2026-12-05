@@ -1,0 +1,53 @@
+{
+  "slug": "mermaid",
+  "name": "Diagrams (Mermaid)",
+  "binary": "mmdc",
+  "base_args": [
+    "-p",
+    "/app/cli_tools/puppeteer-config.json"
+  ],
+  "usage": "Render Mermaid diagrams to PNG, SVG or PDF.\n\nTwo steps, always:\n  1. cli_mermaid_write flow.mmd  -- write the diagram source\n  2. cli_mermaid_run  -i flow.mmd -o flow.png -s 2 -b white\n\nCommon options:\n  -t default|forest|dark|neutral   theme\n  -b white|transparent|'#F0F0F0'   background (png/svg only)\n  -s 2                             scale factor; use 2 or 3 for a crisp PNG\n  -w 1600 -H 1200                  page size\n  -f, --pdfFit                     scale a PDF to fit the chart\n  -e svg|png|pdf                   output format if it is not clear from -o\n\nDiagram keywords this build (mermaid 11.17.0) actually accepts. Use one of these as the\nfirst line and do not invent others -- an unknown keyword fails with\n\"No diagram type detected\":\n\n  flowchart, graph, flowchart-elk, sequenceDiagram, classDiagram, classDiagram-v2,\n  stateDiagram, stateDiagram-v2, erDiagram, gantt, pie, mindmap, timeline, journey,\n  quadrantChart, gitGraph, requirementDiagram, requirement, block-beta, block,\n  sankey-beta, sankey, xychart-beta, xychart, kanban, ishikawa, ishikawa-beta,\n  architecture-beta, architecture, treemap, treemap-beta, radar-beta, venn-beta,\n  wardley-beta, cynefin-beta, packet-beta, packet, info, eventmodeling,\n  swimlane-beta, treeView-beta, railroad-beta, railroad-ebnf-beta, railroad-abnf-beta,\n  railroad-peg-beta, C4Context, C4Container, C4Component, C4Dynamic, C4Deployment\n\nNotes that have actually caught people out:\n- A fishbone diagram is `ishikawa`. There is NO `fishboneDiagram` keyword.\n  `ishikawa` is indentation-only: the first line after the keyword is the effect, each\n  further indent level is a category and then a cause. `title`, `category` and `cause`\n  are NOT keywords -- if you write them they are printed as labels.\n- `cynefin` and `wardley` on their own are not detected; they are `cynefin-beta` and\n  `wardley-beta`.\n- When a render fails, the error names the line number and points at the column\n  (\"Parse error on line 4\"). Fix that line with cli_mermaid_write and run it again.\n- Chinese and Japanese labels render correctly here (Noto CJK is installed).\n- If you pass a Markdown file to -i, the output name gets a suffix\n  (out.svg becomes out-1.svg). Check cli_mermaid_ls before delivering.\n- cli_mermaid_show only accepts PNG. To check an SVG, render the same source to PNG\n  and show that.\n\nAlways render a PNG and call cli_mermaid_show on it before cli_mermaid_deliver.",
+  "timeout_seconds": 180,
+  "max_consecutive_calls": 25,
+  "writable_extensions": [
+    ".mmd",
+    ".mermaid",
+    ".md",
+    ".json",
+    ".css"
+  ],
+  "deliverable_extensions": [
+    ".svg",
+    ".png",
+    ".pdf"
+  ],
+  "blocked_deliverable_extensions": [
+    ".mmd",
+    ".mermaid",
+    ".json",
+    ".css"
+  ],
+  "visual_extensions": [
+    ".png",
+    ".svg"
+  ],
+  "importable_mimetypes": [
+    "text/markdown",
+    "text/plain",
+    "application/json",
+    "application/octet-stream"
+  ],
+  "env": {
+    "PUPPETEER_EXECUTABLE_PATH": "/usr/bin/chromium",
+    "PUPPETEER_SKIP_DOWNLOAD": "true",
+    "XDG_CONFIG_HOME": "$WORKSPACE/.config",
+    "XDG_CACHE_HOME": "$WORKSPACE/.cache"
+  },
+  "mimetypes": {
+    ".svg": "image/svg+xml",
+    ".mmd": "text/plain"
+  },
+  "version_args": [
+    "--version"
+  ]
+}

@@ -1,0 +1,70 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "文件管理" %}
+{% block admin_body %}
+<h1>文件管理</h1>
+<p class="muted">
+  共 {{ stats.total }} 个条目。
+  {% for name, info in stats.roots.items() %}{{ info.label }} {{ info.files }} 个文件（{{ human_size(info.bytes) }}）{% if not loop.last %} · {% endif %}{% endfor %}。
+  放进「共享库」的文件，agent <strong>下一次工具调用就能搜到</strong>。
+</p>
+
+<div class="file-search">
+  <input type="search" name="q" value="{{ query }}" autocomplete="off"
+         placeholder="全局搜索：多个词是 AND，支持 * ?，ext:pdf，in:library，files:"
+         hx-get="/admin/files/table"
+         hx-trigger="keyup changed delay:150ms, search"
+         hx-target="#file-table"
+         hx-include="[name='root'],[name='path']">
+  <input type="hidden" name="root" value="{{ current_root }}">
+  <input type="hidden" name="path" value="{{ current_path }}">
+</div>
+
+<div class="root-tabs">
+  {% for r in roots %}
+  <a href="/admin/files?root={{ r.name }}"
+     class="root-tab {{ 'active' if r.name == current_root }}"
+     title="{{ r.note }}">
+    {{ r.label }}
+    <span class="muted">{{ stats.roots[r.name].files }}</span>
+    {% if not r.writable %}<span class="ro">只读</span>{% endif %}
+  </a>
+  {% endfor %}
+</div>
+
+{% if not query %}
+<div class="breadcrumb muted small">
+  <a href="/admin/files?root={{ current_root }}">{{ current_root }}</a>
+  {% for c in crumbs %} / <a href="/admin/files?root={{ current_root }}&path={{ c.path }}">{{ c.name }}</a>{% endfor %}
+</div>
+{% endif %}
+
+<div id="file-status"></div>
+
+{% for r in roots %}{% if r.name == current_root and r.writable %}
+<div class="file-actions">
+  <form hx-post="/api/admin/files/upload" hx-target="#file-status"
+        hx-encoding="multipart/form-data" class="inline-form">
+    <input type="hidden" name="root" value="{{ current_root }}">
+    <input type="hidden" name="path" value="{{ current_path }}">
+    <input type="file" name="files" multiple required>
+    <button class="primary" type="submit">上传到这里</button>
+  </form>
+  <form hx-post="/api/admin/files/mkdir" hx-target="#file-status" class="inline-form">
+    <input type="hidden" name="root" value="{{ current_root }}">
+    <input type="hidden" name="path" value="{{ current_path }}">
+    <input name="name" placeholder="新建目录名" required>
+    <button type="submit">新建目录</button>
+  </form>
+</div>
+{% endif %}{% endfor %}
+
+<div id="file-table">
+  {% include "admin/_files_table.html" %}
+</div>
+
+<p class="muted small" style="margin-top:18px">
+  agent 侧对应的函数：<code>files_search</code> / <code>files_list</code> /
+  <code>files_read</code> / <code>files_stage</code> / <code>files_deliver</code>。
+  <code>files_stage</code> 把文件拷进某个工具的本会话沙箱，那个工具才能打开它。
+</p>
+{% endblock %}

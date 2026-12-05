@@ -1,0 +1,77 @@
+{% if error %}<div class="status error-box">{{ error }}</div>{% endif %}
+
+{% if results is not none %}
+  <div class="muted small search-summary">
+    「{{ query }}」匹配到 {{ results|length }} 条{% if results|length >= 300 %}（只显示前 300 条）{% endif %}
+  </div>
+  {% if not results %}
+    <div class="empty">没有匹配的文件。试试少打几个词，或者用 <code>ext:png</code> / <code>in:library</code> 过滤。</div>
+  {% else %}
+  <table class="grid files">
+    <thead><tr><th>名称</th><th>位置</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+    <tbody>
+    {% for e in results %}
+      <tr>
+        <td><span class="ftype {{ 'dir' if e.is_dir else 'file' }}">{{ "DIR" if e.is_dir else e.name.rsplit(".", 1)[-1][:4]|upper if "." in e.name else "—" }}</span>
+          {% if e.is_dir %}
+            <a href="/admin/files?root={{ e.root }}&path={{ e.rel }}">{{ e.name }}</a>
+          {% else %}
+            <a href="/admin/files/download?root={{ e.root }}&path={{ e.rel|urlencode }}">{{ e.name }}</a>
+          {% endif %}
+        </td>
+        <td class="muted small mono">{{ e.root }}/{{ e.parent or "" }}</td>
+        <td class="small">{{ "—" if e.is_dir else human_size(e.size) }}</td>
+        <td class="muted small nowrap">{{ e.modified_iso }}</td>
+        <td class="small nowrap">
+          <form hx-post="/api/admin/files/delete" hx-target="#file-status" class="inline">
+            <input type="hidden" name="root" value="{{ e.root }}">
+            <input type="hidden" name="path" value="{{ e.rel }}">
+            <button class="linkish danger" type="submit"
+                    hx-confirm="删除 {{ e.name }}？">删除</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% else %}
+  {% if not entries %}
+    <div class="empty">这个目录是空的。{% if current_root == "library" %}用上面的上传按钮放点文件进来，agent 立刻就能搜到。{% endif %}</div>
+  {% else %}
+  <table class="grid files">
+    <thead><tr><th>名称</th><th>类型</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+    <tbody>
+    {% if current_path %}
+      <tr><td colspan="5">
+        <a href="/admin/files?root={{ current_root }}&path={{ parent_path }}">↑ 上一级</a>
+      </td></tr>
+    {% endif %}
+    {% for e in entries %}
+      <tr>
+        <td><span class="ftype {{ 'dir' if e.is_dir else 'file' }}">{{ "DIR" if e.is_dir else e.name.rsplit(".", 1)[-1][:4]|upper if "." in e.name else "—" }}</span>
+          {% if e.is_dir %}
+            <a href="/admin/files?root={{ e.root }}&path={{ e.rel }}">{{ e.name }}</a>
+          {% else %}
+            <a href="/admin/files/download?root={{ e.root }}&path={{ e.rel|urlencode }}">{{ e.name }}</a>
+          {% endif %}
+        </td>
+        <td class="muted small">{{ "目录" if e.is_dir else e.mimetype }}</td>
+        <td class="small">{{ "—" if e.is_dir else human_size(e.size) }}</td>
+        <td class="muted small nowrap">{{ e.modified_iso }}</td>
+        <td class="small nowrap">
+          {% for r in roots %}{% if r.name == current_root and r.deletable %}
+          <form hx-post="/api/admin/files/delete" hx-target="#file-status" class="inline">
+            <input type="hidden" name="root" value="{{ e.root }}">
+            <input type="hidden" name="path" value="{{ e.rel }}">
+            <button class="linkish danger" type="submit"
+                    hx-confirm="删除 {{ e.name }}？">删除</button>
+          </form>
+          {% endif %}{% endfor %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endif %}

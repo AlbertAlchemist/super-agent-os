@@ -1,0 +1,3 @@
+{% if error %}<div class="status error-box">{{ error }}</div>
+{% elif ok %}<div class="status ok-box">{{ ok }}{% if reload %} <a href="">刷新</a>{% endif %}</div>
+{% endif %}

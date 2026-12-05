@@ -1,0 +1,54 @@
+{
+  "slug": "n8n",
+  "name": "Workflow automation (n8n)",
+  "binary": "/app/cli_tools/n8n-run",
+  "allowed_subcommands": [
+    "run",
+    "check",
+    "list"
+  ],
+  "usage": "Build and run n8n workflows to process data.\n\nWRITE THE WORKFLOW AS YAML, NOT JSON. A workflow is deeply nested, so passing it as a JSON\nstring means escaping inside escaping - one wrong character and the whole tool call fails to\nparse and the turn is wasted. YAML needs almost no escaping, and a Code node's `jsCode` goes\nin a `|` block where quotes and newlines are literal.\n\n  run   flow.yaml    validate, import and execute; prints the status and each node's output\n  check flow.yaml    validate only (missing trigger, connections pointing at unknown nodes)\n  list               workflows imported in this workspace\n\nComplete working example - copy this shape:\n\nname: Order Processing\nnodes:\n  - name: Manual Trigger\n    type: n8n-nodes-base.manualTrigger\n    typeVersion: 1\n    position: [0, 0]\n    parameters: {}\n  - name: Process Orders\n    type: n8n-nodes-base.code\n    typeVersion: 2\n    position: [220, 0]\n    parameters:\n      jsCode: |\n        const rows = [\n          {city: \"Tokyo\", amount: 120},\n          {city: \"Osaka\", amount: 80},\n        ];\n        const total = rows.reduce((s, r) => s + r.amount, 0);\n        return [{json: {rows, total, average: +(total / rows.length).toFixed(2)}}];\nconnections:\n  Manual Trigger:\n    main:\n      - - node: Process Orders\n          type: main\n          index: 0\n\nRules that come from how n8n actually behaves here:\n- `connections` is keyed by node NAME (not id), and the nesting is\n  connections -> <source name> -> main -> [output index] -> [ {node, type, index} ].\n- Every workflow needs a trigger node; use n8n-nodes-base.manualTrigger.\n- Node types and typeVersions that work in this build - use only these:\n    n8n-nodes-base.manualTrigger    typeVersion 1\n    n8n-nodes-base.code             typeVersion 2\n    n8n-nodes-base.set              typeVersion 3\n    n8n-nodes-base.if               typeVersion 2\n    n8n-nodes-base.httpRequest      typeVersion 4\n    n8n-nodes-base.splitInBatches   typeVersion 3\n    n8n-nodes-base.noOp             typeVersion 1\n- To build data, use a Code node: `return rows.map(r => ({json: r}))`. The Set node's\n  parameter shape changed between typeVersions; getting it wrong yields an empty {} item and\n  the next node fails with \"Cannot read properties of undefined\". If you see that, switch to\n  a Code node.\n- THERE ARE NO CREDENTIALS in this environment. Slack, Google, database and any other\n  authenticated node will fail. Stick to data processing and public HTTP.\n- The workflow id is added automatically; you do not have to write one.\n\nDeliver the result as a .json / .csv / .md file the user can open, not as a raw dump.",
+  "timeout_seconds": 300,
+  "max_consecutive_calls": 15,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".yaml",
+    ".yml",
+    ".json",
+    ".csv",
+    ".md",
+    ".txt"
+  ],
+  "deliverable_extensions": [
+    ".json",
+    ".csv",
+    ".txt",
+    ".md",
+    ".yaml"
+  ],
+  "blocked_deliverable_extensions": [],
+  "visual_extensions": [],
+  "importable_mimetypes": [
+    "application/json",
+    "text/yaml",
+    "application/x-yaml",
+    "text/plain"
+  ],
+  "env": {
+    "PATH": "/opt/node22/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "N8N_USER_FOLDER": "$WORKSPACE/.n8n",
+    "N8N_DIAGNOSTICS_ENABLED": "false",
+    "N8N_VERSION_NOTIFICATIONS_ENABLED": "false",
+    "N8N_TEMPLATES_ENABLED": "false",
+    "N8N_PUBLIC_API_DISABLED": "true",
+    "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS": "false",
+    "DB_SQLITE_POOL_SIZE": "1"
+  },
+  "mimetypes": {
+    ".yaml": "text/yaml",
+    ".yml": "text/yaml"
+  },
+  "version_args": [
+    "--help"
+  ]
+}

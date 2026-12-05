@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Super Agent OS{% endblock %}
+{% block body_class %}chat-page{% endblock %}
+{% block body %}
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">Super Agent OS</div>
+    <button id="new-conversation" class="primary block">新しい会話 / 新对话</button>
+    <div class="section-title">会话</div>
+    <ul id="conversation-list" class="conversation-list"></ul>
+    <div class="sidebar-foot">
+      <a href="/admin/tools">管理后台</a>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <details class="picker model-picker">
+        <summary title="主模型跑对话，副模型跑 sub-agent 和结果审查">
+          模型 <span id="model-summary" class="badge-text">—</span>
+        </summary>
+        <div class="panel">
+          <div class="panel-title">主模型</div>
+          <p class="panel-note">平常对话、调用工具都用它。</p>
+          <select id="model-select">
+            {% for m in models %}
+            <option value="{{ m }}" {% if m == default_model %}selected{% endif %}>{{ m }}</option>
+            {% endfor %}
+          </select>
+
+          <div class="panel-title">副模型</div>
+          <p class="panel-note">给 sub-agent 和结果审查（critic）用，不参与主对话。</p>
+          <select id="secondary-model-select">
+            {% for m in models %}
+            <option value="{{ m }}" {% if m == default_secondary %}selected{% endif %}>{{ m }}</option>
+            {% endfor %}
+          </select>
+
+          <label class="switch-row">
+            <input type="checkbox" id="critic-toggle" checked>
+            <span>
+              <strong>结果审查（critic）</strong>
+              <span class="panel-note">产出文件后由副模型独立审一遍。它看不到主模型的推理，
+                所以不会跟着自圆其说。由模型自己在收尾前调用，不是强制流程。</span>
+            </span>
+          </label>
+        </div>
+      </details>
+
+      <details class="picker tool-picker">
+        <summary>工具 <span id="tool-count" class="badge">自主</span></summary>
+        <div class="panel wide">
+          <label class="switch-row">
+            <input type="checkbox" id="autonomous-toggle" checked>
+            <span>
+              <strong>自主选择</strong>
+              <span class="panel-note">开：全部工具都可用，模型自己挑。
+                关：只能用下面点名的那些——点得越少，非用不可的程度越强。</span>
+            </span>
+          </label>
+          <div id="policy-summary" class="policy-summary"></div>
+          <div class="panel-title">指定工具</div>
+          <div id="tool-list" class="tool-list">加载中…</div>
+        </div>
+      </details>
+
+      <span id="conversation-title" class="conversation-title"></span>
+    </header>
+
+    {% if not model_configured %}
+    <div class="banner warn">
+      ANTHROPIC_API_KEY 未设置。界面、工具与管理后台可用，发消息会返回一句可读的提示。
+      在 <code>.env</code> 里填好后 <code>docker compose restart backend</code>。
+    </div>
+    {% endif %}
+
+    <div id="messages" class="messages"></div>
+
+    <form id="composer" class="composer">
+      <div id="pending-attachments" class="pending-attachments"></div>
+      <div class="composer-row">
+        <label class="attach-button" title="添付">
+          ＋<input type="file" id="file-input" multiple hidden>
+        </label>
+        <textarea id="input" rows="1" placeholder="发消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button type="submit" id="send" class="primary">发送</button>
+      </div>
+    </form>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+{% endblock %}

@@ -1,0 +1,62 @@
+{
+  "slug": "qgis",
+  "name": "Maps (QGIS)",
+  "binary": "/app/cli_tools/qgis-map",
+  "base_args": [
+    "--json"
+  ],
+  "allowed_subcommands": [
+    "project",
+    "layer",
+    "feature",
+    "export",
+    "process",
+    "session",
+    "basemap",
+    "import",
+    "render"
+  ],
+  "usage": "Make real maps with QGIS. State lives in the .qgz project file - QGIS is restarted on\nevery call, so anything not written into the project is lost.\n\n  project new map.qgz [--title \"标题\"]        create the project (EPSG:3857)\n  project info map.qgz                        what is in it\n  layer add map.qgz cities.geojson --name 城市    load a data file as a layer\n  layer list map.qgz\n  feature add map.qgz --layer 销售额 --wkt \"POINT(139.69 35.68)\" \\\n      --attr name=东京 --attr value=120       add one feature (stored in a .geojson beside\n                                              the project, so it survives between calls)\n  basemap map.qgz                             add an OpenStreetMap tile layer (needs network)\n  render map.qgz map.png [--width 1600] [--label name]\n                                              draw the map, framing the data automatically\n  process list [--filter buffer]              the real QGIS processing toolbox (328 algorithms)\n  process help native:buffer                  parameters of one algorithm\n  process run native:buffer --param INPUT=cities.geojson --param DISTANCE=0.5 \\\n      --param OUTPUT=buffer.gpkg\n  import map.qgz buffer.gpkg --name 缓冲区     read a processing result back into the project\n  export map.qgz map.pdf\n  session\n\nThings that will bite you otherwise:\n- WKT IS LONGITUDE FIRST. POINT(139.69 35.68) is Tokyo; POINT(35.68 139.69) is in the ocean\n  off Antarctica. Same for LINESTRING(x y, x y) and POLYGON((x y, ...)).\n- Use `render`, not a hand-built layout. `render` computes the extent from the data and pads\n  it. A hand-built layout whose auto-extent has zero area gives you a pure white image, and\n  that is the single most common way this tool \"succeeds\" while producing nothing.\n- Give `--label <field>` to put labels on the map; without it the map has dots and no names.\n- Add `basemap` before rendering unless the user asked for data only - a map with no\n  background is just dots on white.\n- Coordinates you write are WGS84 (EPSG:4326); the project renders in Web Mercator.\n- After rendering, call the _show function on the PNG and say what the map actually shows.\n  A map that renders without errors can still be blank tiles or the wrong part of the world.",
+  "timeout_seconds": 300,
+  "max_consecutive_calls": 30,
+  "max_output_chars": 12000,
+  "writable_extensions": [
+    ".geojson",
+    ".csv",
+    ".json",
+    ".wkt",
+    ".qml"
+  ],
+  "deliverable_extensions": [
+    ".png",
+    ".pdf",
+    ".qgz",
+    ".gpkg",
+    ".geojson",
+    ".csv"
+  ],
+  "blocked_deliverable_extensions": [],
+  "visual_extensions": [
+    ".png"
+  ],
+  "importable_mimetypes": [
+    "application/geo+json",
+    "application/json",
+    "text/csv",
+    "application/geopackage+sqlite3",
+    "application/octet-stream"
+  ],
+  "env": {
+    "QT_QPA_PLATFORM": "offscreen",
+    "XDG_RUNTIME_DIR": "$WORKSPACE/.runtime",
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"
+  },
+  "mimetypes": {
+    ".qgz": "application/x-qgis-project",
+    ".gpkg": "application/geopackage+sqlite3",
+    ".geojson": "application/geo+json"
+  },
+  "version_args": [
+    "--help"
+  ]
+}

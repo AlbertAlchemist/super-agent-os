@@ -1,0 +1,22 @@
+{
+  "slug": "ffprobe",
+  "name": "Media file inspection",
+  "binary": "ffprobe",
+  "base_args": [
+    "-hide_banner",
+    "-v",
+    "error",
+    "-print_format",
+    "json"
+  ],
+  "usage": "Inspect an audio or video file. A file the user attached has to be copied in with cli_ffprobe_import first; then refer to it by its bare name.\n\nExamples:\n  -show_format -show_streams meeting.mp4\n  -show_entries format=duration,size -show_entries stream=codec_name,width,height clip.mov\n\nOutput is JSON. This tool is read-only: it reports on media, it does not transcode. Pass bare relative file names.",
+  "timeout_seconds": 60,
+  "max_consecutive_calls": 8,
+  "deliverable_extensions": [],
+  "blocked_deliverable_extensions": [],
+  "importable_mimetypes": [
+    "audio/*",
+    "video/*",
+    "application/octet-stream"
+  ]
+}

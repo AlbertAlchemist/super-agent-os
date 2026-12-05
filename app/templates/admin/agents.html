@@ -1,0 +1,43 @@
+{% extends "admin/_layout.html" %}
+{% set page_title = "常驻 Agent" %}
+{% block admin_body %}
+<h1>常驻 Agent 管理</h1>
+<p class="muted">
+  每个常驻 Agent 绑定独立的人设（System Prompt）与 CLI/MCP/内建工具集，由事件总线自动唤醒执行。
+</p>
+
+<table class="grid">
+  <thead>
+    <tr><th>slug</th><th>名称</th><th>描述</th><th>绑定工具</th><th>状态</th></tr>
+  </thead>
+  <tbody>
+  {% for a in agents %}
+    <tr>
+      <td><code>{{ a.slug }}</code></td>
+      <td>{{ a.name }}</td>
+      <td class="small">{{ a.description }}</td>
+      <td class="mono small">{{ (a.enabled_tool_slugs or [])|join(", ") or "（无）" }}</td>
+      <td>
+        <button hx-post="/api/admin/agents/{{ a.uuid }}/toggle" hx-target="#agent-status">
+          {{ "已启用" if a.is_enabled else "已停用" }}
+        </button>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<div id="agent-status"></div>
+
+<h2>创建或更新常驻 Agent</h2>
+<form hx-post="/api/admin/agents" hx-target="#new-agent-status" class="card">
+  <input name="slug" placeholder="slug（如 release-manager）" required>
+  <input name="name" placeholder="显示名称（如 Release Manager Agent）" required>
+  <input name="description" placeholder="职责描述">
+  <input name="tools" placeholder="绑定工具 slug，逗号分隔（如 git_inspect, mermaid, files, events）" value="files, events">
+  <textarea name="system_prompt" rows="5" placeholder="Agent 角色人设与执行准则"></textarea>
+  <div class="row">
+    <button class="primary" type="submit">保存 Agent</button>
+    <span id="new-agent-status"></span>
+  </div>
+</form>
+{% endblock %}

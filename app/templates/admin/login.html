@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}登录 · Agent OS{% endblock %}
+{% block body_class %}login-page{% endblock %}
+{% block body %}
+<form class="login-card {{ 'shake' if error }}" method="post" action="/admin/login">
+  <h1>Agent OS 管理后台</h1>
+
+  {% if error %}
+  <div class="login-error" role="alert">
+    <span class="login-error-icon">✕</span>
+    <span>{{ error }}</span>
+  </div>
+  {% endif %}
+
+  {% if not password_configured %}
+  <p class="hint">当前未设置 <code>ADMIN_PASSWORD</code>。在 <code>.env</code> 里设置后
+    <code>docker compose up -d</code>（<code>restart</code> 不会重读 .env）。</p>
+  {% endif %}
+
+  <input type="hidden" name="next" value="{{ next }}">
+  <input type="password" name="password" placeholder="管理员密码" autofocus
+         autocomplete="current-password" class="{{ 'invalid' if error }}">
+  <button class="primary" type="submit">登录</button>
+</form>
+{% endblock %}

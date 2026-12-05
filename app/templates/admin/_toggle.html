@@ -1,0 +1,5 @@
+<button class="toggle {{ 'on' if tool.is_enabled else 'off' }}"
+        hx-post="/api/admin/tools/{{ tool.uuid }}/toggle"
+        hx-target="closest .toggle-wrap" hx-swap="innerHTML">
+  {{ "启用中" if tool.is_enabled else "已停用" }}
+</button>
