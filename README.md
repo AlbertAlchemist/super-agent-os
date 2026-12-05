@@ -140,4 +140,3 @@ migrations/       # Alembic 数据库迁移
 scripts/          # 自动化验证脚本与工具注册 CLI
 ```
 
-更多架构细节与面试对照请查看 [SUPER_AGENT_OS_GUIDE.md](SUPER_AGENT_OS_GUIDE.md) 与 [HANDOFF.md](HANDOFF.md)。
